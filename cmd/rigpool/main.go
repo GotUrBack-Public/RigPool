@@ -164,7 +164,7 @@ func cmdJoin(ctx context.Context, args []string) error {
 	if mainID == self.ID {
 		return errors.New("--main-id ist die ID dieses PCs, gebraucht wird die des Hauptrechners")
 	}
-	inst, err := llama.Find(s.LlamaDir)
+	inst, err := findLlama(&s.LlamaDir)
 	if err != nil {
 		return err
 	}
@@ -181,6 +181,19 @@ func cmdJoin(ctx context.Context, args []string) error {
 	a := &worker.Agent{Install: inst, Devices: s.Device, Threads: s.Threads, Cache: s.Cache}
 	fmt.Printf("Geräte-ID dieses PCs: %s\nWarte auf den Hauptrechner an %s. Beenden mit Strg+C.\n", self.ID, ln.Addr())
 	return a.Run(ctx, ln, self, mainID)
+}
+
+// findLlama makes the folder absolute first, because a saved one has to work
+// from everywhere.
+func findLlama(dir *string) (llama.Install, error) {
+	if *dir != "" {
+		abs, err := filepath.Abs(*dir)
+		if err != nil {
+			return llama.Install{}, err
+		}
+		*dir = abs
+	}
+	return llama.Find(*dir)
 }
 
 type startSettings struct {
@@ -234,7 +247,7 @@ func cmdStart(ctx context.Context, args []string) error {
 	if err := llama.CheckModel(s.Model); err != nil {
 		return err
 	}
-	inst, err := llama.Find(s.LlamaDir)
+	inst, err := findLlama(&s.LlamaDir)
 	if err != nil {
 		return err
 	}

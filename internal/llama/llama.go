@@ -197,6 +197,7 @@ func ServerArgs(rpcAddr, model string, port int, parallel int, plan []string) []
 		"-np", strconv.Itoa(parallel),
 		"--fit", "off", // the plan is already checked, llama.cpp must not change it
 		"--split-mode", "layer",
+		"--cache-ram", "0", // old conversations would fill up to 8 GiB that nobody planned for
 		"--host", "127.0.0.1", "--port", strconv.Itoa(port),
 		"--alias", strings.TrimSuffix(filepath.Base(model), ".gguf"),
 		"--no-ui")

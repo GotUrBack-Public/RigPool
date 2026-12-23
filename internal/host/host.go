@@ -4,6 +4,7 @@ package host
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -66,6 +67,9 @@ type Host struct {
 	// RetryMax caps the pause between attempts. Zero means 30 s.
 	RetryMax time.Duration
 
+	instance   string // tells this program from another "rigpool start"
+	backendKey string // protects llama-server from other local programs
+
 	mu      sync.Mutex
 	state   State
 	changed chan struct{} // closed on every state change
@@ -111,7 +115,7 @@ func (h *Host) Run(ctx context.Context, ln net.Listener) error {
 			return err
 		}
 		if wasReady {
-			everReady, wait = true, time.Second
+			everReady, wait, last = true, time.Second, ""
 		}
 		h.set(State{Phase: Failed, Message: capitalize(err.Error())})
 		if err.Error() != last { // do not repeat the same line on every retry
@@ -138,13 +142,14 @@ func (h *Host) defaults() {
 	if h.RetryMax == 0 {
 		h.RetryMax = 30 * time.Second
 	}
+	h.instance, h.backendKey = rand.Text(), rand.Text()
 }
 
 // session is one complete life of the pool, from connecting to failure.
 func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	client := ctl.NewClient(h.WorkerAddr, h.Self, h.WorkerID)
+	client := ctl.NewClient(h.WorkerAddr, h.Self, h.WorkerID, h.instance)
 	defer client.Close()
 
 	sctx, done := context.WithTimeout(ctx, sessionTimeout)
@@ -180,6 +185,9 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 
 	tunnel, err := link.OpenTunnel(func(ctx context.Context) (net.Conn, error) {
 		return link.Dial(ctx, h.WorkerAddr, h.Self, h.WorkerID, link.ProtoRPC)
+	}, func(err error) {
+		// llama-server would silently load everything on this PC.
+		cancel(fmt.Errorf("die Verbindung zu Worker %s ist abgerissen: %w", name, err))
 	})
 	if err != nil {
 		return false, err
@@ -190,7 +198,13 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	slog.Info("Worker verbunden, prüfe Speicher", "worker", name)
 	plan, err := h.plan(ctx, tunnel.Addr(), st)
 	if err != nil {
-		return false, orCause(ctx, err)
+		// Without the worker llama.cpp fails in many ways that look like a
+		// broken or too large model. Its agent needs a moment to notice.
+		select {
+		case <-ctx.Done():
+		case <-time.After(300 * time.Millisecond):
+		}
+		return false, h.explainExit(ctx, client, name, st.Session.ID, err)
 	}
 	for _, s := range plan.Shares {
 		slog.Info("Verteilung", "wo", s.Name, "belegt", llama.GiB(s.NeedMiB), "frei", llama.GiB(s.FreeMiB))
@@ -202,7 +216,8 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	}
 	h.set(State{Phase: Loading, Message: "Modell wird geladen", Worker: name, Shares: plan.Shares})
 	slog.Info("Modell wird geladen, der Anteil des Workers geht dabei durchs Netz")
-	srv, err := proc.Start(h.Install.ServerPath, llama.ServerArgs(tunnel.Addr(), h.Model, port, h.Parallel, plan.Args), llama.Env(),
+	srv, err := proc.Start(h.Install.ServerPath, llama.ServerArgs(tunnel.Addr(), h.Model, port, h.Parallel, plan.Args),
+		append(llama.Env(), "LLAMA_API_KEY="+h.backendKey), // or any website in this PC's browser could use it
 		func(line string) { slog.Debug("llama-server", "ausgabe", line) })
 	if err != nil {
 		return false, fmt.Errorf("llama-server startet nicht: %w", err)
@@ -395,13 +410,6 @@ func waitHealthy(ctx context.Context, p *proc.Process, backend *url.URL) error {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-}
-
-func orCause(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	return err
 }
 
 func (h *Host) set(s State) { h.setReady(s, nil) }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,6 +19,32 @@ import (
 // maxPending bounds unauthenticated connections, so that a device in the LAN
 // cannot tie up memory by opening sockets and staying silent.
 const maxPending = 32
+
+// pendingConns holds connections until they have authenticated. If there are
+// too many, the oldest one goes: the paired PC needs only milliseconds, so it is
+// the silent ones that are old.
+type pendingConns struct {
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (p *pendingConns) add(c net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.conns) >= maxPending {
+		p.conns[0].Close()
+		p.conns = slices.Delete(p.conns, 0, 1)
+	}
+	p.conns = append(p.conns, c)
+}
+
+func (p *pendingConns) remove(c net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i := slices.Index(p.conns, c); i >= 0 {
+		p.conns = slices.Delete(p.conns, i, i+1)
+	}
+}
 
 // Server accepts connections from exactly one paired PC.
 type Server struct {
@@ -45,11 +72,11 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		ctl.Close()
 	}()
 
-	ln = LANOnly(ln)
+	lan := LANOnly(ln)
 	cfg := tlsConfig(s.Self, s.Peer, ProtoControl, ProtoRPC)
-	pending := make(chan struct{}, maxPending)
+	var pending pendingConns
 	for {
-		conn, err := ln.Accept()
+		conn, err := lan.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -60,15 +87,10 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			}
 			return err
 		}
-		select {
-		case pending <- struct{}{}:
-		default:
-			conn.Close()
-			continue
-		}
+		pending.add(conn)
 		go func() {
 			tc, err := handshake(ctx, conn, cfg)
-			<-pending
+			pending.remove(conn)
 			if err != nil {
 				return
 			}

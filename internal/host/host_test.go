@@ -106,6 +106,7 @@ type pool struct {
 	cable      *cable
 	workerID   *identity.Identity
 	workerInst llama.Install
+	workerRAM  func() (uint64, error) // nil for the real one
 	stopWorker func()
 	result     chan error
 }
@@ -144,7 +145,7 @@ func (p *pool) startWorker(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	agent, mainID := &worker.Agent{Install: p.workerInst}, p.host.Self.ID
+	agent, mainID := &worker.Agent{Install: p.workerInst, FreeRAM: p.workerRAM}, p.host.Self.ID
 	go func() { defer close(done); agent.Run(ctx, ln, p.workerID, mainID) }()
 	var once sync.Once
 	p.stopWorker = func() { once.Do(func() { cancel(); <-done }) }
@@ -191,7 +192,9 @@ func (p *pool) fails(t *testing.T, contains string) {
 
 func (p *pool) chat(t *testing.T, tokens int) *http.Response {
 	t.Helper()
-	body, _ := json.Marshal(map[string]any{"max_tokens": tokens, "stream": true})
+	body, _ := json.Marshal(map[string]any{
+		"max_tokens": tokens, "stream": true, "messages": []map[string]string{{"role": "user", "content": "Hi"}},
+	})
 	c := &http.Client{Timeout: 20 * time.Second}
 	resp, err := c.Post(p.url+"/v1/chat/completions", "application/json", strings.NewReader(string(body)))
 	if err != nil {
@@ -332,4 +335,45 @@ func TestHeartbeatRunsWhileLoading(t *testing.T) {
 	p.waitFor(t, Loading, "")
 	p.cable.set(p.cable.target, true)
 	p.waitFor(t, Failed, "erreichbar")
+}
+
+func TestWorkerLostDuringTheCheckIsNotTheModelsFault(t *testing.T) {
+	t.Parallel()
+	p := setup(t, fakellama.Behaviour{NeedRPC: 100, PlanTime: time.Second}, fakellama.Behaviour{})
+	p.startWorker(t)
+	p.startHost(t)
+	p.waitFor(t, Checking, "")
+	time.Sleep(200 * time.Millisecond)
+	p.stopWorker()
+	p.waitFor(t, Failed, "erreichbar")
+	p.startWorker(t)
+	p.waitFor(t, Ready, "")
+}
+
+// Without the worker llama-server would load everything on this PC and say ok.
+func TestCutWhileModelStartsIsNoticed(t *testing.T) {
+	t.Parallel()
+	p := setup(t, fakellama.Behaviour{NeedRPC: 100, SlowStart: time.Second}, fakellama.Behaviour{})
+	p.startWorker(t)
+	worker := p.cable.target
+	p.startHost(t)
+	p.waitFor(t, Loading, "")
+	p.cable.set("127.0.0.1:1", false) // open connections survive, new ones fail
+	p.waitFor(t, Failed, "ist abgerissen")
+	p.cable.set(worker, false)
+	p.waitFor(t, Ready, "")
+}
+
+func TestLlamaServerWantsTheKey(t *testing.T) {
+	t.Parallel()
+	p := ready(t)
+	_, backend, _ := p.host.snapshot()
+	resp, err := http.Post(backend.JoinPath("v1/chat/completions").String(), "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("llama-server answers other programs with %d", resp.StatusCode)
+	}
 }

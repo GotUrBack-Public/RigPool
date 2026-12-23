@@ -22,6 +22,10 @@ const (
 	PathSession = "/session" // POST starts one, DELETE ends it
 )
 
+// HeaderInstance names the running "rigpool start". Two of them on the same main
+// PC have the same device ID, but a worker serves only one.
+const HeaderInstance = "RigPool-Instance"
+
 const maxReply = 1 << 20
 
 // Status is what a worker reports about itself.
@@ -52,11 +56,14 @@ type RemoteError struct{ Message string }
 func (e *RemoteError) Error() string { return e.Message }
 
 // Client talks to one worker.
-type Client struct{ http *http.Client }
+type Client struct {
+	http     *http.Client
+	instance string
+}
 
 // NewClient prepares a client. Connections are opened on demand.
-func NewClient(addr string, self *identity.Identity, peer identity.ID) *Client {
-	return &Client{http: &http.Client{Transport: &http.Transport{
+func NewClient(addr string, self *identity.Identity, peer identity.ID, instance string) *Client {
+	return &Client{instance: instance, http: &http.Client{Transport: &http.Transport{
 		MaxIdleConns: 1,
 		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return link.Dial(ctx, addr, self, peer, link.ProtoControl)
@@ -89,6 +96,7 @@ func (c *Client) call(ctx context.Context, method, path string) (Status, error) 
 	if err != nil {
 		return st, err
 	}
+	req.Header.Set(HeaderInstance, c.instance)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return st, errors.Unwrap(err) // drop the internal URL from the message

@@ -46,7 +46,7 @@ func start(t *testing.T, a *Agent) *rig {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- a.Run(ctx, ln, r.worker, r.main.ID) }()
-	r.client = ctl.NewClient(r.addr, r.main, r.worker.ID)
+	r.client = ctl.NewClient(r.addr, r.main, r.worker.ID, "eins")
 	t.Cleanup(func() { r.client.Close(); cancel(); <-done })
 	return r
 }
@@ -173,12 +173,42 @@ func TestStrangerCannotControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := ctl.NewClient(r.addr, stranger, r.worker.ID)
+	c := ctl.NewClient(r.addr, stranger, r.worker.ID, "eins")
 	defer c.Close()
 	if _, err := c.StartSession(t.Context()); !link.IsRejection(err) {
 		t.Fatalf("got %v", err)
 	}
 	if st, _ := r.client.Status(t.Context()); st.Session != nil {
 		t.Fatal("stranger started a session")
+	}
+}
+
+// Two programs on the main PC share its device ID, but not the worker.
+func TestSecondProgramIsRefused(t *testing.T) {
+	r := start(t, &Agent{Install: fakellama.Install(t, fakellama.Behaviour{}), MainTimeout: 2 * time.Second})
+	first, err := r.client.StartSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := ctl.NewClient(r.addr, r.main, r.worker.ID, "zwei")
+	defer second.Close()
+	if _, err := second.StartSession(t.Context()); err == nil || !strings.Contains(err.Error(), "wird schon von einem anderen") {
+		t.Fatalf("got %v", err)
+	}
+	if err := second.EndSession(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := r.client.Status(t.Context()); err != nil || st.Session == nil || st.Session.ID != first.Session.ID || !st.Session.Alive {
+		t.Fatalf("the first program lost its session: %+v %v", st.Session, err)
+	}
+	// The first one crashed. Questions of the second one do not count for it.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		second.Status(t.Context())
+		if _, err = second.StartSession(t.Context()); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker stays taken after a crash: %v", err)
+		}
 	}
 }

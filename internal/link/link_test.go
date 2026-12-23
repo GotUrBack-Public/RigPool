@@ -169,7 +169,7 @@ func TestTunnelCarriesDataUnchanged(t *testing.T) {
 	addr := startServer(t, worker, main.ID)
 	tun, err := OpenTunnel(func(ctx context.Context) (net.Conn, error) {
 		return Dial(ctx, addr, main, worker.ID, ProtoRPC)
-	})
+	}, func(err error) { t.Error(err) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestTunnelCloseEndsOpenConnections(t *testing.T) {
 	addr := startServer(t, worker, main.ID)
 	tun, err := OpenTunnel(func(ctx context.Context) (net.Conn, error) {
 		return Dial(ctx, addr, main, worker.ID, ProtoRPC)
-	})
+	}, func(err error) { t.Error(err) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,5 +219,70 @@ func TestTunnelCloseEndsOpenConnections(t *testing.T) {
 	case <-closed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close hangs")
+	}
+}
+
+func TestTunnelReportsUnreachablePC(t *testing.T) {
+	failed := make(chan error, 1)
+	broken := errors.New("kaputt")
+	tun, err := OpenTunnel(func(context.Context) (net.Conn, error) { return nil, broken }, func(err error) { failed <- err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Close()
+	c, err := net.Dial("tcp", tun.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	select {
+	case err := <-failed:
+		if err != broken {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("nobody is told")
+	}
+}
+
+// Silent connections from another device must not lock out the paired PC.
+func TestSilentConnectionsDoNotBlock(t *testing.T) {
+	main, worker := newID(t), newID(t)
+	addr := startServer(t, worker, main.ID)
+	for range 2 * maxPending {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+	}
+	start := time.Now()
+	c, err := Dial(t.Context(), addr, main, worker.ID, ProtoRPC)
+	if err != nil {
+		t.Fatalf("paired PC is locked out: %v", err)
+	}
+	c.Close()
+	if d := time.Since(start); d > handshakeTimeout/2 {
+		t.Fatalf("paired PC had to wait %s", d)
+	}
+}
+
+// Only the race detector can see a failure here.
+func TestStopWhileStarting(t *testing.T) {
+	id := newID(t)
+	for i := range 100 {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		srv := &Server{Self: id, Peer: id.ID, Control: http.NotFoundHandler(), RPC: func(c net.Conn) { c.Close() }}
+		go func() { done <- srv.Serve(ctx, ln) }()
+		time.Sleep(time.Duration(i) * time.Microsecond)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
 }

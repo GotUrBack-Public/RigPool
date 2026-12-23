@@ -3,7 +3,6 @@ package link
 import (
 	"context"
 	"io"
-	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -50,7 +49,8 @@ type Tunnel struct {
 }
 
 // OpenTunnel listens on a free loopback port and dials out per connection.
-func OpenTunnel(dial func(context.Context) (net.Conn, error)) (*Tunnel, error) {
+// failed is called if that is not possible while the tunnel is open.
+func OpenTunnel(dial func(context.Context) (net.Conn, error), failed func(error)) (*Tunnel, error) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -71,7 +71,9 @@ func OpenTunnel(dial func(context.Context) (net.Conn, error)) (*Tunnel, error) {
 				defer local.Close()
 				remote, err := dial(ctx)
 				if err != nil {
-					slog.Warn("Tunnel zum Worker fehlgeschlagen", "fehler", err)
+					if ctx.Err() == nil {
+						failed(err)
+					}
 					return
 				}
 				if !t.track(local, remote) {

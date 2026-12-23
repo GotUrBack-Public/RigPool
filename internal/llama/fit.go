@@ -1,10 +1,12 @@
 package llama
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -110,11 +112,15 @@ func (in Install) Fit(ctx context.Context, r FitRequest) (Plan, error) {
 }
 
 // margins raises the safety margin of devices whose free memory llama.cpp
-// overestimates, so that it plans with the real value.
+// overestimates, so that it plans with the real value. llama.cpp expects them
+// in the order of the model's devices, where rpc-servers always come first,
+// while --list-devices shows them last.
 func margins(devs []Device, real map[string]uint64) string {
 	if len(devs) == 0 {
 		return ""
 	}
+	devs = slices.Clone(devs)
+	slices.SortStableFunc(devs, func(a, b Device) int { return cmp.Compare(rpcFirst(a.Name), rpcFirst(b.Name)) })
 	parts := make([]string, len(devs))
 	for i, d := range devs {
 		m := uint64(defaultMarginMiB)
@@ -124,6 +130,15 @@ func margins(devs []Device, real map[string]uint64) string {
 		parts[i] = strconv.FormatUint(m, 10)
 	}
 	return strings.Join(parts, ",")
+}
+
+func isRPC(device string) bool { return strings.HasPrefix(device, "RPC") }
+
+func rpcFirst(device string) int {
+	if isRPC(device) {
+		return 0
+	}
+	return 1
 }
 
 // parsePlanArgs reads the line llama-fit-params prints for use in a shell,
@@ -169,12 +184,31 @@ func parseBreakdown(out string) ([]Share, error) {
 			break
 		}
 		var shares []Share
+		var host *Share
+		var extraNeed, extraModel uint64
 		for _, r := range msg.Data.Rows {
+			if r.Kind == "buffer_type" {
+				// Weights the CPU keeps in another layout, for example
+				// CPU_REPACK or AMX. They are in the same RAM as the host row.
+				extraNeed += r.Self
+				extraModel += r.Model
+				continue
+			}
 			shares = append(shares, Share{
-				Name: r.Name, RPC: strings.HasPrefix(r.Name, "RPC"), Host: r.Kind == "host",
+				Name: r.Name, RPC: isRPC(r.Name), Host: r.Kind == "host",
 				ModelMiB: r.Model, NeedMiB: r.Self, FreeMiB: r.Free,
 			})
 		}
+		for i := range shares {
+			if shares[i].Host {
+				host = &shares[i]
+			}
+		}
+		if host == nil {
+			break
+		}
+		host.NeedMiB += extraNeed
+		host.ModelMiB += extraModel
 		return shares, nil
 	}
 	return nil, errors.New("llama-fit-params hat keine Speicheraufstellung ausgegeben")

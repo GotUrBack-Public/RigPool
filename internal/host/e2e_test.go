@@ -19,18 +19,7 @@ import (
 //
 //	RIGPOOL_E2E_LLAMA_DIR=… RIGPOOL_E2E_MODEL=….gguf go test ./internal/host -run RealLlama
 func TestRealLlama(t *testing.T) {
-	dir, model := os.Getenv("RIGPOOL_E2E_LLAMA_DIR"), os.Getenv("RIGPOOL_E2E_MODEL")
-	if dir == "" || model == "" {
-		t.Skip("RIGPOOL_E2E_LLAMA_DIR and RIGPOOL_E2E_MODEL are not set")
-	}
-	inst, err := llama.Find(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := setup(t, fakellama.Behaviour{}, fakellama.Behaviour{})
-	p.host.Install, p.workerInst = inst, inst
-	p.host.Model, p.host.Ctx = model, 2048
-	p.host.BeatEvery, p.host.BeatTimeout = 0, 0 // the shipped timing
+	p := realPool(t)
 	p.startWorker(t)
 	p.startHost(t)
 	s := p.waitReady(t)
@@ -84,6 +73,51 @@ func TestRealLlama(t *testing.T) {
 	if after := answer(); after != before {
 		t.Fatalf("different answer after recovery: %q, before %q", after, before)
 	}
+}
+
+// TestRealLlamaSplit is what RigPool is for: the worker alone is too small, so
+// a part of the model stays in the RAM of the main PC.
+func TestRealLlamaSplit(t *testing.T) {
+	p := realPool(t)
+	p.workerRAM = func() (uint64, error) { return 1024 + 160, nil } // llama.cpp keeps 1024 MiB free
+	p.startWorker(t)
+	p.startHost(t)
+	s := p.waitReady(t)
+	if len(s.Shares) != 2 || s.Shares[0].ModelMiB == 0 || s.Shares[1].ModelMiB < 20 {
+		t.Fatalf("the model is not split: %+v", s.Shares)
+	}
+	if s.Shares[0].NeedMiB > 160 {
+		t.Errorf("the worker gets more than it has: %+v", s.Shares[0])
+	}
+	if b, _ := io.ReadAll(p.chat(t, 5).Body); !strings.Contains(string(b), "[DONE]") {
+		t.Fatalf("%s", b)
+	}
+	_, backend, _ := p.host.snapshot()
+	resp, err := http.Post(backend.JoinPath("v1/chat/completions").String(), "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("llama-server answers other programs with %d", resp.StatusCode)
+	}
+}
+
+func realPool(t *testing.T) *pool {
+	t.Helper()
+	dir, model := os.Getenv("RIGPOOL_E2E_LLAMA_DIR"), os.Getenv("RIGPOOL_E2E_MODEL")
+	if dir == "" || model == "" {
+		t.Skip("RIGPOOL_E2E_LLAMA_DIR and RIGPOOL_E2E_MODEL are not set")
+	}
+	inst, err := llama.Find(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := setup(t, fakellama.Behaviour{}, fakellama.Behaviour{})
+	p.host.Install, p.workerInst = inst, inst
+	p.host.Model, p.host.Ctx = model, 2048
+	p.host.BeatEvery, p.host.BeatTimeout = 0, 0 // the shipped timing
+	return p
 }
 
 func (p *pool) waitReady(t *testing.T) State {
