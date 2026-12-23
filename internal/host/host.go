@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GotUrBack-Public/RigPool/internal/chat"
 	"github.com/GotUrBack-Public/RigPool/internal/ctl"
 	"github.com/GotUrBack-Public/RigPool/internal/identity"
 	"github.com/GotUrBack-Public/RigPool/internal/link"
@@ -77,6 +79,10 @@ type Host struct {
 	BeatMisses             int
 	// RetryMax caps the pause between attempts. Zero means 30 s.
 	RetryMax time.Duration
+	// Runner answers the chats of the web page. Nil means the model alone.
+	Runner chat.Runner
+
+	chats *chat.Chats
 
 	instance   string // tells this program from another "rigpool start"
 	backendKey string // protects llama-server from other local programs
@@ -85,6 +91,7 @@ type Host struct {
 	state   State
 	changed chan struct{} // closed on every state change
 	backend *url.URL      // set while Ready
+	tunnel  *link.Tunnel  // set while there is one
 }
 
 // setupError marks problems that only the user can solve. Before the pool has
@@ -103,6 +110,7 @@ func (h *Host) Run(ctx context.Context, ln net.Listener) error {
 	apiErr := make(chan error, 1)
 	go func() { apiErr <- srv.Serve(link.LANOnly(ln)) }()
 	defer srv.Close()
+	defer h.chats.Close()
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -203,6 +211,9 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	beat.Go(func() { h.heartbeat(ctx, client, name, st.Session.ID, cancel) })
 
 	own, err := h.Install.Version(ctx)
+	if ctx.Err() != nil { // the worker dropped out, llama.cpp is fine
+		return false, context.Cause(ctx)
+	}
 	if err != nil {
 		return false, setupError{err}
 	}
@@ -217,12 +228,15 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 		return link.Dial(ctx, h.WorkerAddr, h.Self, h.WorkerID, link.ProtoRPC)
 	}, func(err error) {
 		// llama-server would silently load everything on this PC.
-		cancel(fmt.Errorf("die Verbindung zu Worker %s ist abgerissen: %w", name, err))
+		slog.Debug("Tunnel zum Worker", "fehler", err) // technical and English
+		cancel(fmt.Errorf("die Verbindung zu Worker %s ist abgerissen", name))
 	})
 	if err != nil {
 		return false, err
 	}
 	defer tunnel.Close()
+	h.setTunnel(tunnel)
+	defer h.setTunnel(nil)
 	pcs := []pc{{addr: tunnel.Addr(), name: name, devices: st.Session.Devices, freeRAM: st.FreeRAMMiB}}
 
 	var local *llama.RPCServer
@@ -341,7 +355,11 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	}
 	// Publish the reason before llama-server is stopped, so that requests cut
 	// off by the stop can already name it.
-	h.set(State{Phase: Failed, Message: capitalize(err.Error()), Worker: name})
+	msg := capitalize(err.Error())
+	if parent.Err() != nil {
+		msg = "RigPool wird beendet"
+	}
+	h.set(State{Phase: Failed, Message: msg, Worker: name})
 	return true, err
 }
 
@@ -567,6 +585,7 @@ func (h *Host) explainExit(ctx context.Context, client *ctl.Client, name, sessio
 func (h *Host) explainConnect(err error) error {
 	var mismatch *link.PeerMismatchError
 	var remote *ctl.RemoteError
+	var network net.Error
 	switch {
 	case errors.As(err, &mismatch):
 		return setupf("unter %s antwortet ein anderer PC als erwartet: %w", h.WorkerAddr, err)
@@ -574,6 +593,9 @@ func (h *Host) explainConnect(err error) error {
 		return setupf("der Worker %s kennt diesen PC nicht. Dort muss RigPool mit --main-id %s laufen", h.WorkerAddr, h.Self.ID)
 	case errors.As(err, &remote):
 		return fmt.Errorf("Worker %s meldet: %w", h.WorkerAddr, err)
+	case errors.As(err, &network): // its text is technical and English
+		slog.Debug("Verbindung zum Worker", "fehler", err)
+		return fmt.Errorf("Worker %s ist nicht erreichbar (ausgeschaltet, andere Adresse, Firewall oder RigPool dort nicht gestartet)", h.WorkerAddr)
 	}
 	return fmt.Errorf("Worker %s ist nicht erreichbar: %w", h.WorkerAddr, err)
 }
@@ -628,6 +650,45 @@ func (h *Host) snapshot() (State, *url.URL, <-chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.state, h.backend, h.changed
+}
+
+func (h *Host) setTunnel(t *link.Tunnel) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.tunnel = t
+}
+
+// OnTurn names the PC that has to act right now. While the pool computes, that
+// is the worker if it still owes an answer, else this PC.
+func (h *Host) OnTurn() string {
+	h.mu.Lock()
+	state, tunnel := h.state, h.tunnel
+	h.mu.Unlock()
+	if state.Phase == Connecting {
+		return h.WorkerAddr // its name is not known yet
+	}
+	if tunnel != nil {
+		if _, awaiting := tunnel.Traffic(); awaiting {
+			return state.Worker
+		}
+	}
+	name, err := os.Hostname()
+	if err != nil {
+		return "Hauptrechner"
+	}
+	return name
+}
+
+// LastTraffic is when bytes last moved between the PCs.
+func (h *Host) LastTraffic() time.Time {
+	h.mu.Lock()
+	tunnel := h.tunnel
+	h.mu.Unlock()
+	if tunnel == nil {
+		return time.Time{}
+	}
+	last, _ := tunnel.Traffic()
+	return last
 }
 
 func modelName(path string) string {

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -300,6 +301,98 @@ func TestStopWhileStarting(t *testing.T) {
 		cancel()
 		if err := <-done; err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestTunnelKnowsWhoseTurnItIs(t *testing.T) {
+	other := make(chan net.Conn, 1)
+	tun, err := OpenTunnel(func(context.Context) (net.Conn, error) {
+		a, b := net.Pipe()
+		other <- b
+		return a, nil
+	}, func(err error) { t.Error(err) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Close()
+	expect := func(when string, want bool) time.Time {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			last, awaiting := tun.Traffic()
+			if awaiting == want {
+				return last
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: awaiting an answer = %v", when, awaiting)
+			}
+		}
+	}
+	if !expect("before any traffic", false).IsZero() {
+		t.Fatal("reports traffic that never happened")
+	}
+	local, err := net.Dial("tcp", tun.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	remote := <-other
+	buf := make([]byte, 4)
+	var last time.Time
+	for range 100 { // the answer often arrives before the writer goroutine runs on
+		io.WriteString(local, "ping")
+		io.ReadFull(remote, buf)
+		sent := expect("after the question", true)
+		if sent.Before(last) || time.Since(sent) > 5*time.Second {
+			t.Fatalf("wrong time: %v after %v", sent, last)
+		}
+		io.WriteString(remote, "pong")
+		if _, err := io.ReadFull(local, buf); err != nil {
+			t.Fatal(err)
+		}
+		last = expect("after the answer", false)
+	}
+}
+
+// Parts of the model go to the worker without a reply. Once it has taken them,
+// it is the main PC that has to act.
+func TestTunnelKnowsWhatNeedsNoAnswer(t *testing.T) {
+	near, far := net.Pipe()
+	defer near.Close()
+	tun := &Tunnel{opened: time.Now()}
+	m := &meter{Conn: near, t: tun}
+	command := func(number byte, size int) []byte {
+		return append(binary.LittleEndian.AppendUint64([]byte{number}, uint64(size)), make([]byte, size)...)
+	}
+	const setTensor, getTensor, graphCompute = 6, 8, 10
+	for _, c := range []struct {
+		name  string
+		bytes []byte
+		want  bool
+	}{
+		{"part of the model", command(setTensor, 100_000), false},
+		{"question", command(getTensor, 300), true},
+		{"empty question", command(getTensor, 0), true},
+		{"work", append(command(setTensor, 5000), command(graphCompute, 2000)...), true},
+		{"part of the model again", append(command(getTensor, 10), command(setTensor, 7)...), false},
+	} {
+		for rest := c.bytes; len(rest) > 0; { // the pieces do not fit the commands
+			n := min(len(rest), 1000)
+			if len(rest) < 20 {
+				n = 1
+			}
+			written := make(chan bool)
+			go func() { m.Write(rest[:n]); close(written) }()
+			io.ReadFull(far, make([]byte, 1))
+			if _, awaiting := tun.Traffic(); n > 1 && !awaiting {
+				t.Fatalf("%s: the other PC is still taking it", c.name)
+			}
+			io.ReadFull(far, make([]byte, n-1))
+			<-written
+			rest = rest[n:]
+		}
+		if _, awaiting := tun.Traffic(); awaiting != c.want {
+			t.Errorf("%s: awaiting an answer = %v", c.name, awaiting)
 		}
 	}
 }

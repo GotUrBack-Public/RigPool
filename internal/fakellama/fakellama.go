@@ -32,6 +32,7 @@ type Behaviour struct {
 	RPCLives   time.Duration // ggml-rpc-server dies after this time
 	Loading    time.Duration
 	PlanTime   time.Duration // the plan fails if the worker is gone afterwards
+	AskTime    time.Duration // before llama-server tells its version
 	SlowStart  time.Duration // before llama-server connects to the worker
 	Unpatched  bool          // llama-server without RigPool's patch
 	NeedDraft  int           // MiB the draft model needs in the main PC's RAM
@@ -40,6 +41,9 @@ type Behaviour struct {
 }
 
 const configName = "fake.json"
+
+// Endless is a word that the model repeats until it is stopped.
+const Endless = "endlos"
 
 // Main runs the imitation if the test binary was started under the name of a
 // llama.cpp program. Call it first in TestMain.
@@ -201,6 +205,7 @@ func roundTrip(rw *bufio.ReadWriter) bool {
 
 func server(b Behaviour) {
 	if has("--version") {
+		time.Sleep(b.AskTime)
 		fmt.Fprintf(os.Stderr, "version: 1.2.0-dev (build 13368, commit %s)\n", b.Commit)
 		return
 	}
@@ -259,18 +264,38 @@ func server(b Behaviour) {
 			return
 		}
 		var body struct {
-			MaxTokens int `json:"max_tokens"`
+			MaxTokens int  `json:"max_tokens"`
+			Progress  bool `json:"return_progress"`
+			Messages  []struct{ Content string }
 		}
 		json.NewDecoder(req.Body).Decode(&body)
 		w.Header().Set("Content-Type", "text/event-stream")
-		for range body.MaxTokens {
+		compute := func(event string) {
 			if !conns.work() {
 				fmt.Fprintln(os.Stderr, "/src/ggml-rpc.cpp:32: Remote RPC server crashed or returned malformed response")
 				os.Exit(134)
 			}
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+			fmt.Fprint(w, event+"\n\n")
 			w.(http.Flusher).Flush()
+		}
+		if body.Progress {
+			compute(`data: {"choices":[{"delta":{"role":"assistant","content":null}}],"prompt_progress":{"total":2,"cache":0,"processed":1,"time_ms":1}}`)
+		}
+		// Without a number of tokens the model repeats the last message.
+		tokens := strings.SplitAfter(strings.Repeat("a", body.MaxTokens), "a")
+		if n := len(body.Messages); n > 0 && body.MaxTokens == 0 {
+			tokens = strings.SplitAfter(body.Messages[n-1].Content, " ")
+		}
+		for i := 0; i < len(tokens) && req.Context().Err() == nil; i++ {
+			if tokens[i] == "" {
+				continue
+			}
+			text, _ := json.Marshal(tokens[i])
+			compute(`data: {"choices":[{"delta":{"content":` + string(text) + `}}]}`)
 			time.Sleep(20 * time.Millisecond)
+			if strings.TrimSpace(tokens[i]) == Endless {
+				i--
+			}
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	})

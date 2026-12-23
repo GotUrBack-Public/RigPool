@@ -5,39 +5,51 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/GotUrBack-Public/RigPool/internal/fakellama"
 )
 
+const evil = "https://boese.example"
+
+// access lists who may use the API. The code is for a backend that is not ready.
+var access = []struct {
+	name, key, host, auth, origin string
+	want                          int
+}{
+	{"local without key", "", "127.0.0.1:8080", "", "", 503},
+	{"local web app", "", "localhost:8080", "", "http://localhost:3000", 503},
+	{"foreign web page", "", "127.0.0.1:8080", "", evil, 403},
+	{"sandboxed web page", "", "127.0.0.1:8080", "", "null", 403},
+	{"DNS rebinding", "", "boese.example:8080", "", "", 403},
+	{"key missing", "geheim", "192.168.1.2:8080", "", "", 401},
+	{"key wrong", "geheim", "192.168.1.2:8080", "Bearer falsch", "", 401},
+	{"key right", "geheim", "192.168.1.2:8080", "Bearer geheim", evil, 503},
+}
+
+func request(h http.Handler, method, path, host, auth, origin string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, nil)
+	r.Host = host
+	if auth != "" {
+		r.Header.Set("Authorization", auth)
+	}
+	if origin != "" {
+		r.Header.Set("Origin", origin)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
 func TestAPIAccess(t *testing.T) {
-	const evil = "https://boese.example"
-	for _, c := range []struct {
-		name, key, host, auth, origin string
-		want                          int
-	}{
-		{"local without key", "", "127.0.0.1:8080", "", "", 503},
-		{"local web app", "", "localhost:8080", "", "http://localhost:3000", 503},
-		{"foreign web page", "", "127.0.0.1:8080", "", evil, 403},
-		{"sandboxed web page", "", "127.0.0.1:8080", "", "null", 403},
-		{"DNS rebinding", "", "boese.example:8080", "", "", 403},
-		{"key missing", "geheim", "192.168.1.2:8080", "", "", 401},
-		{"key wrong", "geheim", "192.168.1.2:8080", "Bearer falsch", "", 401},
-		{"key right", "geheim", "192.168.1.2:8080", "Bearer geheim", evil, 503},
-	} {
+	for _, c := range access {
 		for _, path := range []string{"/v1/models", "/rigpool/status"} {
 			h := &Host{APIKey: c.key, state: State{Phase: Loading, Message: "Modell wird geladen"}}
-			r := httptest.NewRequest("GET", path, nil)
-			r.Host = c.host
-			if c.auth != "" {
-				r.Header.Set("Authorization", c.auth)
-			}
-			if c.origin != "" {
-				r.Header.Set("Origin", c.origin)
-			}
-			w := httptest.NewRecorder()
-			h.handler().ServeHTTP(w, r)
+			w := request(h.handler(), "GET", path, c.host, c.auth, c.origin)
 			want := c.want
 			if want == 503 && path == "/rigpool/status" {
 				want = 200
@@ -59,7 +71,7 @@ func TestAPIAccess(t *testing.T) {
 
 func TestOnlyV1IsPublic(t *testing.T) {
 	h := &Host{state: State{Phase: Ready}}
-	for _, path := range []string{"/", "/slots", "/props", "/completion", "/v1/../slots"} {
+	for _, path := range []string{"/slots", "/props", "/completion", "/v1/../slots"} {
 		r := httptest.NewRequest("GET", "http://127.0.0.1"+path, nil)
 		w := httptest.NewRecorder()
 		h.handler().ServeHTTP(w, r)
@@ -103,4 +115,40 @@ func TestCheckAPIAddr(t *testing.T) {
 			t.Errorf("%q key=%q: %v", c.addr, c.key, err)
 		}
 	}
+}
+
+// llama-server often starts to answer in the very moment in which it has got
+// the whole question. That must not break the connection to it.
+func TestQuickAnswerIsNotCutOff(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.CopyN(io.Discard, r.Body, r.ContentLength)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		time.Sleep(time.Millisecond)
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer backend.Close()
+	addr, _ := url.Parse(backend.URL)
+	h := &Host{BeatTimeout: time.Millisecond, state: State{Phase: Ready}, backend: addr}
+	api := httptest.NewServer(h.handler())
+	defer api.Close()
+	var tasks sync.WaitGroup
+	for range 8 {
+		tasks.Go(func() {
+			for range 250 {
+				resp, err := http.Post(api.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true}`))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				b, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil || string(b) != "data: [DONE]\n\n" {
+					t.Errorf("%q %v", b, err)
+					return
+				}
+			}
+		})
+	}
+	tasks.Wait()
 }

@@ -16,12 +16,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GotUrBack-Public/RigPool/internal/chat"
 	"github.com/GotUrBack-Public/RigPool/internal/link"
+	"github.com/GotUrBack-Public/RigPool/internal/web"
 )
 
 // handler is the public API: OpenAI-compatible under /v1/, plus RigPool's own
-// status. llama-server's other endpoints stay private.
+// status, chats and page. llama-server's other endpoints stay private.
 func (h *Host) handler() http.Handler {
+	runner := h.Runner
+	if runner == nil {
+		runner = chat.Llama{Backend: h, Key: h.backendKey}
+	}
+	h.chats = chat.New(runner, h)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		s := h.State()
@@ -35,9 +42,11 @@ func (h *Host) handler() http.Handler {
 		writeJSON(w, http.StatusOK, h.State())
 	}))
 	mux.HandleFunc("/v1/", h.guard(h.proxy))
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+	h.chatRoutes(mux)
+	// Without data, so the page is there before anybody has entered a key.
+	mux.Handle("/", web.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "Diese Adresse gibt es nicht. Die API liegt unter /v1/.")
-	})
+	})))
 	return mux
 }
 
@@ -88,6 +97,15 @@ func (h *Host) proxy(w http.ResponseWriter, r *http.Request) {
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(backend)
 			p.Out.Header.Set("Authorization", "Bearer "+h.backendKey)
+			// The body is closed as soon as the answer begins. llama-server can
+			// be that quick while the transport still checks whether the body
+			// really ends here, and that would break the connection.
+			if n := p.In.ContentLength; n > 0 {
+				p.Out.Body = struct {
+					io.Reader
+					io.Closer
+				}{io.LimitReader(p.In.Body, n), p.In.Body}
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {

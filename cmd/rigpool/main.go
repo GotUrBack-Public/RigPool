@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 
 	"github.com/GotUrBack-Public/RigPool/internal/host"
@@ -27,7 +28,7 @@ const usage = `RigPool verbindet PCs im lokalen Netz, damit ein großes Sprachmo
 
   rigpool id      zeigt die Geräte-ID dieses PCs
   rigpool join    stellt den Speicher dieses PCs bereit (Worker)
-  rigpool start   lädt das Modell und startet die API (Hauptrechner)
+  rigpool start   lädt das Modell, startet die Chat-Seite und die API (Hauptrechner)
   rigpool version
 
 Alle Optionen eines Befehls zeigt "rigpool <befehl> -h".
@@ -221,7 +222,7 @@ func cmdStart(ctx context.Context, args []string) error {
 	o.StringVar(&s.Compress, "compress", s.Compress, "Zwischenergebnisse zwischen den PCs verkleinern: auto (nach Netzwerk), float16, int8, off")
 	o.IntVar(&s.Ctx, "ctx", s.Ctx, "Kontextlänge in Token")
 	o.IntVar(&s.Parallel, "parallel", s.Parallel, "gleichzeitige Anfragen, sie teilen sich den Kontext")
-	o.StringVar(&s.API, "api", s.API, "Adresse der API")
+	o.StringVar(&s.API, "api", s.API, "Adresse für Chat-Seite und API")
 	o.StringVar(&s.APIKey, "api-key", s.APIKey, "API-Schlüssel, Pflicht wenn die API im LAN erreichbar ist (auch: RIGPOOL_API_KEY)")
 	o.StringVar(&s.LlamaDir, "llama-dir", s.LlamaDir, "Ordner mit den llama.cpp-Programmen")
 	if err := o.parse(args, "start", &s); err != nil {
@@ -301,7 +302,8 @@ func cmdStart(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	fmt.Printf("API: http://%s/v1  Beenden mit Strg+C.\n", ln.Addr())
+	page := pageURL(ln.Addr().(*net.TCPAddr))
+	fmt.Printf("Chat im Browser: %s\nAPI für andere Programme: %sv1\nBeenden mit Strg+C.\n", page, page)
 	h := &host.Host{
 		Install: inst, Self: self, WorkerAddr: s.Worker, WorkerID: workerID,
 		Model: s.Model, Draft: draft, Compress: s.Compress, Patched: patched, Ctx: s.Ctx, Parallel: s.Parallel, APIKey: key,
@@ -320,4 +322,14 @@ func checkDraft(patched bool, model, draft string) error {
 		return fmt.Errorf("Vorausraten braucht auf diesem PC das Zusatzpaket von RigPool für llama.cpp %s, siehe README. Ohne: --speculate=false", llama.Recommended)
 	}
 	return nil
+}
+
+// pageURL is where a browser on this PC finds the page. If RigPool listens on
+// all addresses, the one it reports cannot be opened.
+func pageURL(a *net.TCPAddr) string {
+	host := a.IP.String()
+	if a.IP.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(a.Port)) + "/"
 }

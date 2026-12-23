@@ -368,6 +368,23 @@ func TestCutWhileModelStartsIsNoticed(t *testing.T) {
 	p.waitFor(t, Ready, "")
 }
 
+// This once ended the program with "llama-server startet nicht".
+func TestWorkerLostDuringFirstStart(t *testing.T) {
+	t.Parallel()
+	p := setup(t, fakellama.Behaviour{NeedRPC: 100, AskTime: 2 * time.Second}, fakellama.Behaviour{})
+	p.startWorker(t)
+	p.startHost(t)
+	for p.cable.bytes.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond) // the session exists, llama-server is being asked
+	p.stopWorker()
+	p.waitFor(t, Failed, "erreichbar")
+	fakellama.Configure(t, p.host.Install.Dir, fakellama.Behaviour{NeedRPC: 100})
+	p.startWorker(t)
+	p.waitFor(t, Ready, "")
+}
+
 func TestLlamaServerWantsTheKey(t *testing.T) {
 	t.Parallel()
 	p := ready(t)

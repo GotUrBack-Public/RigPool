@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/binary"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -135,5 +137,19 @@ func TestOldSettingsKeepSpeculationOn(t *testing.T) {
 	s := startSettings{Guess: true}
 	if err := loadSettings(dir, "start", &s); err != nil || !s.Guess || s.Ctx != 4096 {
 		t.Fatalf("%+v %v", s, err)
+	}
+}
+
+func TestPageURL(t *testing.T) {
+	for addr, want := range map[string]string{
+		"127.0.0.1:8080":    "http://127.0.0.1:8080/",
+		"0.0.0.0:8080":      "http://127.0.0.1:8080/",
+		"[::]:8080":         "http://127.0.0.1:8080/",
+		"[::1]:8080":        "http://[::1]:8080/",
+		"192.168.1.10:9000": "http://192.168.1.10:9000/",
+	} {
+		if got := pageURL(net.TCPAddrFromAddrPort(netip.MustParseAddrPort(addr))); got != want {
+			t.Errorf("%s: %s", addr, got)
+		}
 	}
 }
