@@ -58,7 +58,8 @@ jobs:
         run: |
           mkdir llama
           case "${{ matrix.archive }}" in
-            *.zip) unzip -q e2e/llama -d llama ;;
+            # Git Bash has no unzip and its own tar cannot read zip files, the one of Windows can.
+            *.zip) "$SYSTEMROOT/System32/tar.exe" -xf e2e/llama -C llama ;;
             *) tar -xzf e2e/llama -C llama ;;
           esac
       - name: Real llama.cpp, including an unplugged cable
