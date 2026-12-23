@@ -1,0 +1,335 @@
+package host
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/GotUrBack-Public/RigPool/internal/fakellama"
+	"github.com/GotUrBack-Public/RigPool/internal/identity"
+	"github.com/GotUrBack-Public/RigPool/internal/llama"
+	"github.com/GotUrBack-Public/RigPool/internal/worker"
+)
+
+func TestMain(m *testing.M) {
+	fakellama.Main()
+	os.Exit(m.Run())
+}
+
+// cable is the network between the PCs. It can be unplugged: packets vanish,
+// but no connection is closed.
+type cable struct {
+	ln      net.Listener
+	mu      sync.Mutex
+	target  string
+	cut     bool
+	plugged *sync.Cond
+}
+
+func newCable(t *testing.T, target string) *cable {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &cable{ln: ln, target: target}
+	c.plugged = sync.NewCond(&c.mu)
+	t.Cleanup(func() { c.set(target, false); ln.Close() })
+	go func() {
+		for {
+			a, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				c.wait()
+				c.mu.Lock()
+				target := c.target
+				c.mu.Unlock()
+				b, err := net.Dial("tcp4", target)
+				if err != nil {
+					a.Close()
+					return
+				}
+				go c.copy(a, b)
+				c.copy(b, a)
+			}()
+		}
+	}()
+	return c
+}
+
+func (c *cable) wait() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.cut {
+		c.plugged.Wait()
+	}
+}
+
+func (c *cable) set(target string, cut bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.target, c.cut = target, cut
+	c.plugged.Broadcast()
+}
+
+func (c *cable) copy(dst, src net.Conn) {
+	defer dst.Close()
+	defer src.Close()
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		c.wait()
+		if n > 0 {
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+type pool struct {
+	host       *Host
+	url        string
+	cable      *cable
+	workerID   *identity.Identity
+	workerInst llama.Install
+	stopWorker func()
+	result     chan error
+}
+
+func newIdentity(t *testing.T) *identity.Identity {
+	id, err := identity.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func setup(t *testing.T, mainB, workerB fakellama.Behaviour) *pool {
+	t.Helper()
+	p := &pool{workerID: newIdentity(t), result: make(chan error, 1)}
+	model := filepath.Join(t.TempDir(), "Test-Q4.gguf")
+	if err := os.WriteFile(model, []byte("GGUF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.workerInst = fakellama.Install(t, workerB)
+	p.host = &Host{
+		Install: fakellama.Install(t, mainB), Self: newIdentity(t), WorkerID: p.workerID.ID,
+		Model: model, Ctx: 4096, Parallel: 1,
+		BeatEvery: 100 * time.Millisecond, BeatTimeout: 400 * time.Millisecond, RetryMax: time.Second,
+	}
+	p.cable = newCable(t, "127.0.0.1:1")
+	p.host.WorkerAddr = p.cable.ln.Addr().String()
+	return p
+}
+
+func (p *pool) startWorker(t *testing.T) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	agent, mainID := &worker.Agent{Install: p.workerInst}, p.host.Self.ID
+	go func() { defer close(done); agent.Run(ctx, ln, p.workerID, mainID) }()
+	var once sync.Once
+	p.stopWorker = func() { once.Do(func() { cancel(); <-done }) }
+	t.Cleanup(p.stopWorker)
+	p.cable.set(ln.Addr().String(), false)
+}
+
+func (p *pool) startHost(t *testing.T) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.url = "http://" + ln.Addr().String()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); p.result <- p.host.Run(ctx, ln) }()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+func (p *pool) waitFor(t *testing.T, phase Phase, contains string) State {
+	t.Helper()
+	var s State
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if s = p.host.State(); s.Phase == phase && strings.Contains(s.Message, contains) {
+			return s
+		}
+	}
+	t.Fatalf("never reached %q with %q, last state: %+v", phase, contains, s)
+	return s
+}
+
+func (p *pool) fails(t *testing.T, contains string) {
+	t.Helper()
+	select {
+	case err := <-p.result:
+		if err == nil || !strings.Contains(err.Error(), contains) {
+			t.Fatalf("want error with %q, got %v", contains, err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("did not give up, state: %+v", p.host.State())
+	}
+}
+
+func (p *pool) chat(t *testing.T, tokens int) *http.Response {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"max_tokens": tokens, "stream": true})
+	c := &http.Client{Timeout: 20 * time.Second}
+	resp, err := c.Post(p.url+"/v1/chat/completions", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func ready(t *testing.T) *pool {
+	t.Helper()
+	p := setup(t, fakellama.Behaviour{NeedRPC: 100, NeedHost: 1}, fakellama.Behaviour{})
+	p.startWorker(t)
+	p.startHost(t)
+	p.waitFor(t, Ready, "")
+	return p
+}
+
+func TestChatThroughThePool(t *testing.T) {
+	t.Parallel()
+	p := ready(t)
+	b, err := io.ReadAll(p.chat(t, 3).Body)
+	if err != nil || strings.Count(string(b), `"content":"a"`) != 3 || !strings.HasSuffix(string(b), "data: [DONE]\n\n") {
+		t.Fatalf("%q %v", b, err)
+	}
+	s := p.host.State()
+	if s.Model != "Test-Q4" || len(s.Shares) != 2 || !strings.HasSuffix(s.Shares[0].Name, "(CPU)") {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestWorkerMayStartLater(t *testing.T) {
+	t.Parallel()
+	p := setup(t, fakellama.Behaviour{NeedRPC: 100}, fakellama.Behaviour{})
+	p.startHost(t)
+	p.waitFor(t, Failed, "nicht erreichbar")
+	resp := p.chat(t, 1)
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(b), "nicht erreichbar") {
+		t.Fatalf("%d %s", resp.StatusCode, b)
+	}
+	p.startWorker(t)
+	p.waitFor(t, Ready, "")
+}
+
+// The cable is pulled in the middle of an answer. llama-server would hang
+// forever and keep reporting "ok".
+func TestUnpluggedCableDuringAnswer(t *testing.T) {
+	t.Parallel()
+	p := ready(t)
+	resp := p.chat(t, 100000)
+	r := bufio.NewReader(resp.Body)
+	if _, err := r.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	p.cable.set(p.cable.target, true)
+	rest, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("stream did not end cleanly: %v", err)
+	}
+	if !strings.Contains(string(rest), `"error"`) || !strings.Contains(string(rest), "nicht mehr erreichbar") || strings.Contains(string(rest), "[DONE]") {
+		t.Fatalf("client is not told what happened: …%s", rest[max(0, len(rest)-300):])
+	}
+	p.waitFor(t, Failed, "erreichbar")
+	p.cable.set(p.cable.target, false)
+	p.waitFor(t, Ready, "")
+	if b, _ := io.ReadAll(p.chat(t, 2).Body); !strings.Contains(string(b), "[DONE]") {
+		t.Fatalf("pool does not work after recovery: %s", b)
+	}
+}
+
+func TestWorkerStoppedWhileIdle(t *testing.T) {
+	t.Parallel()
+	p := ready(t)
+	p.stopWorker()
+	p.waitFor(t, Failed, "erreichbar")
+	resp, err := http.Get(p.url + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/health says %d although the worker is gone", resp.StatusCode)
+	}
+	p.startWorker(t)
+	p.waitFor(t, Ready, "")
+}
+
+func TestDifferentVersionsAreRefused(t *testing.T) {
+	t.Parallel()
+	p := setup(t, fakellama.Behaviour{Commit: "aaaaaaa"}, fakellama.Behaviour{Commit: "bbbbbbb"})
+	p.startWorker(t)
+	p.startHost(t)
+	p.fails(t, "verschiedene llama.cpp-Versionen")
+}
+
+func TestModelThatDoesNotFitIsRefused(t *testing.T) {
+	t.Parallel()
+	for name, b := range map[string]fakellama.Behaviour{
+		"(CPU) braucht":           {NeedRPC: 1 << 30},
+		"dieser PC (RAM) braucht": {NeedRPC: 1, NeedHost: 1 << 30},
+	} {
+		p := setup(t, b, fakellama.Behaviour{})
+		p.startWorker(t)
+		p.startHost(t)
+		p.fails(t, name)
+	}
+}
+
+func TestBrokenModelIsExplained(t *testing.T) {
+	t.Parallel()
+	p := setup(t, fakellama.Behaviour{FitFails: true}, fakellama.Behaviour{})
+	p.startWorker(t)
+	p.startHost(t)
+	p.fails(t, "unknown model architecture")
+}
+
+func TestWrongIDsAreExplained(t *testing.T) {
+	t.Parallel()
+	p := setup(t, fakellama.Behaviour{}, fakellama.Behaviour{})
+	p.startWorker(t)
+	p.host.WorkerID = newIdentity(t).ID
+	p.startHost(t)
+	p.fails(t, "ein anderer PC als erwartet")
+
+	p = setup(t, fakellama.Behaviour{}, fakellama.Behaviour{})
+	p.startWorker(t)
+	p.host.Self = newIdentity(t) // the worker still expects the old ID
+	p.startHost(t)
+	p.fails(t, "--main-id "+string(p.host.Self.ID))
+}
+
+func TestHeartbeatRunsWhileLoading(t *testing.T) {
+	t.Parallel()
+	p := setup(t, fakellama.Behaviour{NeedRPC: 1, Loading: time.Hour}, fakellama.Behaviour{})
+	p.startWorker(t)
+	p.startHost(t)
+	p.waitFor(t, Loading, "")
+	p.cable.set(p.cable.target, true)
+	p.waitFor(t, Failed, "erreichbar")
+}

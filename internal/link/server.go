@@ -45,6 +45,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		ctl.Close()
 	}()
 
+	ln = LANOnly(ln)
 	cfg := tlsConfig(s.Self, s.Peer, ProtoControl, ProtoRPC)
 	pending := make(chan struct{}, maxPending)
 	for {
@@ -58,11 +59,6 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 				continue
 			}
 			return err
-		}
-		if !remoteIsLAN(conn) {
-			slog.Warn("Verbindung von außerhalb des lokalen Netzes abgewiesen", "von", conn.RemoteAddr())
-			conn.Close()
-			continue
 		}
 		select {
 		case pending <- struct{}{}:
@@ -118,9 +114,24 @@ func handshake(ctx context.Context, conn net.Conn, cfg *tls.Config) (*tls.Conn, 
 	return nil, err
 }
 
-func remoteIsLAN(c net.Conn) bool {
-	ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
-	return err == nil && IsLAN(ap.Addr())
+// LANOnly drops connections that come from outside the local network.
+func LANOnly(ln net.Listener) net.Listener { return lanListener{ln} }
+
+type lanListener struct{ net.Listener }
+
+func (l lanListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
+		if err == nil && IsLAN(ap.Addr()) {
+			return c, nil
+		}
+		slog.Warn("Verbindung von außerhalb des lokalen Netzes abgewiesen", "von", c.RemoteAddr())
+		c.Close()
+	}
 }
 
 // connListener hands already accepted connections to an http.Server.
