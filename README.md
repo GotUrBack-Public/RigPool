@@ -12,14 +12,14 @@ immer schneller.
 
 ## Stand
 
-Version 1 in Entwicklung: **2 PCs, ein Modell, Verbindung von Hand, Chat über die API.**
+Version 1 in Entwicklung: **2 PCs, ein Modell, Verbindung von Hand, Chat im Browser und über die API.**
 Windows und Linux, 64 Bit.
 
 Getestet ist bisher mit kleinen Modellen auf der CPU und beiden Rollen auf
 einem Rechner. Ein Test mit echten Grafikkarten und zwei PCs im LAN steht noch aus.
 
 Geplant, aber noch nicht enthalten: automatische Suche, Kopplung per kurzem
-Code, Web-Oberfläche, 5 PCs, Neuverteilen nach einem Ausfall.
+Code, 5 PCs, Neuverteilen nach einem Ausfall.
 
 ## Einrichten
 
@@ -66,13 +66,23 @@ Dank `--save` reichen danach `rigpool join` und `rigpool start`.
 
 ### 4. Chatten
 
+**Im Browser:** auf dem Hauptrechner `http://127.0.0.1:8080/` öffnen. Die Adresse
+steht auch in der Ausgabe von `rigpool start`. Während das Modell arbeitet, zeigt
+die Seite nur, was gerade passiert. Die Antwort erscheint, wenn sie fertig ist.
+Neu laden oder schließen bricht nichts ab. Die Chats liegen nur im Speicher und
+sind nach einem Neustart von RigPool weg.
+
+**Mit anderen Programmen:** Jedes Programm mit OpenAI-kompatibler API
+funktioniert, Basis-URL `http://127.0.0.1:8080/v1`. Zum Ausprobieren:
+
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Hallo!"}]}'
 ```
 
-Jedes Programm mit OpenAI-kompatibler API funktioniert, Basis-URL
-`http://127.0.0.1:8080/v1`. Für Zugriff von anderen Geräten:
-`--api 0.0.0.0:8080 --api-key EIN-LANGER-SCHLÜSSEL`. Diese Verbindung ist nicht verschlüsselt.
+**Von anderen Geräten im LAN:** `rigpool start` mit
+`--api 0.0.0.0:8080 --api-key EIN-LANGER-SCHLÜSSEL` starten und
+`http://IP-DES-HAUPTRECHNERS:8080/` öffnen. Die Seite fragt nach dem Schlüssel.
+Diese Verbindung ist nicht verschlüsselt.
 
 ## Vorausraten
 
@@ -172,13 +182,16 @@ prüfen die Geräte-ID der anderen.
 
 Kopplung heißt volles Vertrauen: Wer einen der gekoppelten PCs kontrolliert,
 kann den anderen angreifen und Chats mitlesen. Nur eigene PCs koppeln.
-Einzelheiten stehen im [Design](docs/design-v1.md).
+Einzelheiten stehen im [Design](docs/design-v1.md) und im
+[Design der Web-Oberfläche](docs/web-ui.md).
 
 ## Entwickeln
 
 ```bash
 go test ./...
 ```
+
+Unter Linux prüft das mit installiertem Chrome oder Chromium auch die Seite im Browser.
 
 Mit echtem llama.cpp:
 

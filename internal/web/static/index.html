@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>RigPool</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/highlight.css">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+
+<header>
+  <div class="column">
+    <h1>RigPool</h1>
+    <p id="pool"><span><span class="led"></span><span id="pool-state"></span></span> <span id="model"></span></p>
+    <button id="new" type="button">Neuer Chat</button>
+  </div>
+</header>
+
+<main id="main" aria-label="Unterhaltung" tabindex="0">
+  <div class="column">
+    <p id="empty">Eine Frage oder Aufgabe eingeben. Die Antwort erscheint als Ganzes, sobald sie fertig ist.</p>
+    <div id="log"></div>
+    <button id="ready" class="main" type="button" hidden>Antwort ist fertig – anzeigen</button>
+    <pre id="live" aria-label="Live-Text" hidden></pre>
+    <!-- Not wrapped any further: #line sticks to the edges of #main for as long as its parent is visible. -->
+    <div id="line" hidden>
+      <!-- The layers of two PCs. The light runs through them in the order in which they compute. -->
+      <svg class="layers" viewBox="0 0 22 18" aria-hidden="true">
+        <path d="M9 9h4"/>
+        <rect x="0" y="0" width="9" height="5" rx="1"/>
+        <rect x="0" y="6.5" width="9" height="5" rx="1"/>
+        <rect x="0" y="13" width="9" height="5" rx="1"/>
+        <rect x="13" y="0" width="9" height="5" rx="1"/>
+        <rect x="13" y="6.5" width="9" height="5" rx="1"/>
+        <rect x="13" y="13" width="9" height="5" rx="1"/>
+      </svg>
+      <div class="what">
+        <p id="status"></p>
+        <p id="slow" role="status"></p>
+        <p id="error" role="alert"></p>
+      </div>
+      <div class="actions">
+        <button id="stop" type="button">Stopp</button>
+        <button id="partial" type="button">Bisherigen Text anzeigen</button>
+        <button id="retry" type="button">Erneut versuchen</button>
+      </div>
+    </div>
+    <details id="steps" class="steps" hidden><summary></summary><ol></ol></details>
+  </div>
+</main>
+
+<footer>
+  <div class="column">
+    <p id="notice" role="alert"></p>
+    <form id="composer">
+      <label class="unseen" for="input">Nachricht</label>
+      <textarea id="input" rows="2" placeholder="Frage oder Aufgabe" enterkeyhint="send"></textarea>
+      <label class="check"><input id="live-on" type="checkbox"> Live-Text anzeigen</label>
+      <button id="send">Senden</button>
+    </form>
+    <section id="ask" role="alertdialog" aria-labelledby="ask-title" aria-describedby="ask-text" tabindex="-1" hidden>
+      <h2 id="ask-title"></h2>
+      <p id="ask-text"></p>
+      <div id="ask-options"></div>
+      <form id="ask-form">
+        <label for="ask-input"></label>
+        <input id="ask-input" autocomplete="off" required>
+        <button>Antworten</button>
+      </form>
+    </section>
+  </div>
+</footer>
+
+<form id="key" hidden>
+  <h2>API-Schlüssel eingeben</h2>
+  <p>Er wurde beim Start von RigPool auf dem Hauptrechner festgelegt.</p>
+  <label class="unseen" for="key-input">API-Schlüssel</label>
+  <input id="key-input" type="password" autocomplete="current-password" required>
+  <p id="key-error" role="alert"></p>
+  <button>Weiter</button>
+  <p class="hint">Der Schlüssel bleibt in diesem Tab gespeichert, bis er geschlossen wird.</p>
+</form>
+
+<p id="announce" class="unseen" role="status"></p>
+<noscript><p class="column">Diese Seite braucht JavaScript.</p></noscript>
+</body>
+</html>

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GotUrBack-Public/RigPool/internal/chat"
 	"github.com/GotUrBack-Public/RigPool/internal/fakellama"
 	"github.com/GotUrBack-Public/RigPool/internal/llama"
 	"github.com/GotUrBack-Public/RigPool/internal/proc"
@@ -60,6 +61,27 @@ func TestRealLlama(t *testing.T) {
 		return r.Choices[0].Message.Content
 	}
 	before := answer()
+
+	// The web page: real events, no text before the end, and a stop that
+	// really frees llama-server for the next request.
+	c := newClient(t, p.url)
+	c.send("Tell me a very long story.")
+	quiet := c.listen("", `"steps":[{"status":"Reading","detail":"","ms":`)
+	if !strings.Contains(quiet, `"status":"Writing"`) && !strings.Contains(quiet, `"status":"Thinking"`) || strings.Contains(quiet, "event: text") {
+		t.Fatalf("%s", quiet)
+	}
+	c.listen("?live=1", "event: text")
+	var st chat.State
+	var partial chat.Content
+	if code := c.call("POST", "/stop", "", &st); code != 200 || st.Phase != chat.Stopped || !st.Partial {
+		t.Fatalf("%d %+v", code, st)
+	}
+	if code := c.call("GET", "/partial", "", &partial); code != 200 || partial.Text == "" {
+		t.Fatalf("%d %+v", code, partial)
+	}
+	if again := answer(); again != before {
+		t.Fatalf("different answer after a stop: %q, before %q", again, before)
+	}
 
 	resp := ask(1900, true)
 	defer resp.Body.Close()
