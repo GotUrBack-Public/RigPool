@@ -79,6 +79,9 @@ Jedes Programm mit OpenAI-kompatibler API funktioniert, Basis-URL
 - Fällt der Worker aus, bekommen laufende und neue Anfragen nach spätestens
   etwa 10 Sekunden eine Meldung mit dem Grund. Kommt er zurück, lädt RigPool
   das Modell von selbst neu.
+- **Grenze:** Hängt auf dem Worker nur `ggml-rpc-server` fest, etwa wegen eines
+  Grafiktreibers, während RigPool dort weiterläuft, gibt es keine Meldung. Dann
+  auf dem Worker `rigpool join` neu starten.
 - `rigpool start -v` und `rigpool join -v` zeigen die Ausgaben von llama.cpp.
 
 ## Speicher
@@ -86,6 +89,8 @@ Jedes Programm mit OpenAI-kompatibler API funktioniert, Basis-URL
 - Der Worker stellt normalerweise seine Grafikkarte bereit, ohne Grafikkarte
   seinen RAM. Beides zusammen: `rigpool join --device CUDA0,CPU`.
 - Was in keine Grafikkarte passt, landet im RAM des Hauptrechners und bremst.
+- Eine im Prozessor eingebaute Grafikkarte teilt sich den RAM mit dem PC.
+  RigPool prüft beides einzeln und kann diesen Speicher doppelt zählen.
 - `--ctx` (Standard 8192) braucht ebenfalls Speicher. Passt ein Modell knapp
   nicht, hilft oft ein kleinerer Wert.
 

@@ -37,6 +37,8 @@ type Agent struct {
 	// MainTimeout is how long the main PC may stay silent before its memory
 	// is released. Zero means 15 seconds.
 	MainTimeout time.Duration
+	// FreeRAM measures the free memory in MiB. Nil means the real one.
+	FreeRAM func() (uint64, error)
 
 	startMu sync.Mutex // serialises session changes
 
@@ -48,6 +50,7 @@ type Agent struct {
 
 type session struct {
 	id      string
+	owner   string // see ctl.HeaderInstance
 	addr    string
 	proc    *proc.Process
 	devices []llama.Device
@@ -58,6 +61,9 @@ type session struct {
 func (a *Agent) Run(ctx context.Context, ln net.Listener, self *identity.Identity, main identity.ID) error {
 	if a.MainTimeout == 0 {
 		a.MainTimeout = 15 * time.Second
+	}
+	if a.FreeRAM == nil {
+		a.FreeRAM = sysmem.AvailableMiB
 	}
 	if err := a.refreshVersion(ctx); err != nil {
 		ln.Close()
@@ -97,23 +103,20 @@ func (a *Agent) refreshVersion(ctx context.Context) error {
 func (a *Agent) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+ctl.PathStatus, func(w http.ResponseWriter, r *http.Request) {
-		a.seen()
+		a.seen(r.Header.Get(ctl.HeaderInstance))
 		reply(w, http.StatusOK, a.status())
 	})
 	mux.HandleFunc("POST "+ctl.PathSession, func(w http.ResponseWriter, r *http.Request) {
-		a.seen()
-		if err := a.begin(r.Context()); err != nil {
+		if err := a.begin(r.Context(), r.Header.Get(ctl.HeaderInstance)); err != nil {
 			slog.Error("Start für den Hauptrechner fehlgeschlagen", "fehler", err)
 			reply(w, http.StatusInternalServerError, ctl.Failure{Error: err.Error()})
 			return
 		}
-		a.seen()
 		reply(w, http.StatusOK, a.status())
 	})
 	mux.HandleFunc("DELETE "+ctl.PathSession, func(w http.ResponseWriter, r *http.Request) {
-		a.seen()
 		a.startMu.Lock()
-		if a.end() {
+		if a.owns(r.Header.Get(ctl.HeaderInstance)) && a.end() {
 			slog.Info("Hauptrechner hat sich abgemeldet, Speicher ist wieder frei")
 		}
 		a.startMu.Unlock()
@@ -128,16 +131,33 @@ func reply(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-func (a *Agent) seen() {
+// seen notes a sign of life, but only of the program the session belongs to.
+func (a *Agent) seen(instance string) {
 	a.mu.Lock()
-	a.lastSeen = time.Now()
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	if a.session != nil && a.session.owner == instance {
+		a.lastSeen = time.Now()
+	}
+}
+
+func (a *Agent) owns(instance string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.session != nil && a.session.owner == instance
+}
+
+// busy reports whether another program on the main PC uses this worker. After
+// a crash there the worker is free again as soon as heartbeats are missing.
+func (a *Agent) busy(instance string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.session != nil && a.session.owner != instance && time.Since(a.lastSeen) < a.MainTimeout/2
 }
 
 func (a *Agent) status() ctl.Status {
 	st := ctl.Status{OS: runtime.GOOS}
 	st.Hostname, _ = os.Hostname()
-	st.FreeRAMMiB, _ = sysmem.AvailableMiB()
+	st.FreeRAMMiB, _ = a.FreeRAM()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st.Llama = a.version
@@ -155,9 +175,12 @@ func (a *Agent) status() ctl.Status {
 
 // begin replaces the current session. A fresh process also gets rid of a
 // ggml-rpc-server still waiting for a main PC that vanished without a word.
-func (a *Agent) begin(ctx context.Context) error {
+func (a *Agent) begin(ctx context.Context, instance string) error {
 	a.startMu.Lock()
 	defer a.startMu.Unlock()
+	if a.busy(instance) {
+		return errors.New("wird schon von einem anderen „rigpool start“ auf dem Hauptrechner benutzt")
+	}
 	a.end()
 	if err := a.refreshVersion(ctx); err != nil {
 		return err
@@ -196,7 +219,7 @@ func (a *Agent) begin(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ggml-rpc-server startet nicht: %w", err)
 	}
-	s := &session{id: rand.Text(), addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), proc: p, conns: map[net.Conn]struct{}{}}
+	s := &session{id: rand.Text(), owner: instance, addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), proc: p, conns: map[net.Conn]struct{}{}}
 	if err := waitListening(ctx, s); err != nil {
 		p.Stop()
 		return err
@@ -218,7 +241,7 @@ func (a *Agent) begin(ctx context.Context) error {
 	}
 	slog.Info("Hauptrechner verbunden, Speicher wird bereitgestellt", "geräte", strings.Join(names, ", "))
 	a.mu.Lock()
-	a.session = s
+	a.session, a.lastSeen = s, time.Now()
 	a.mu.Unlock()
 	return nil
 }

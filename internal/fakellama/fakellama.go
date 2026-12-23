@@ -29,6 +29,8 @@ type Behaviour struct {
 	FitFails   bool
 	RPCCrashes bool // ggml-rpc-server dies at start
 	Loading    time.Duration
+	PlanTime   time.Duration // the plan fails if the worker is gone afterwards
+	SlowStart  time.Duration // before llama-server connects to the worker
 }
 
 const configName = "fake.json"
@@ -173,6 +175,9 @@ func server(b Behaviour) {
 		fmt.Fprintf(os.Stderr, "version: 1.2.0-dev (build 13368, commit %s)\n", b.Commit)
 		return
 	}
+	if !has("--list-devices") {
+		time.Sleep(b.SlowStart)
+	}
 	conn, r, ok := dialRPC()
 	if has("--list-devices") {
 		fmt.Println("Available devices:")
@@ -191,6 +196,10 @@ func server(b Behaviour) {
 		io.WriteString(w, `{"status":"ok"}`)
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") != "Bearer "+os.Getenv("LLAMA_API_KEY") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		var body struct {
 			MaxTokens int `json:"max_tokens"`
 		}
@@ -214,9 +223,14 @@ func server(b Behaviour) {
 }
 
 func fit(b Behaviour) {
-	c, _, ok := dialRPC()
+	c, r, ok := dialRPC()
 	if ok {
 		defer c.Close()
+	}
+	time.Sleep(b.PlanTime)
+	if ok && !roundTrip(c, r) {
+		fmt.Fprintln(os.Stderr, "/src/ggml-rpc.cpp:32: recv failed (bytes_recv=0, size_to_recv=8)")
+		os.Exit(1)
 	}
 	if b.FitFails {
 		fmt.Fprintln(os.Stderr, "0.00.000.002 E llama_model_load: unknown model architecture: 'neu'")

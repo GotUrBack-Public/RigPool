@@ -91,9 +91,25 @@ Host 89 0 11
 	}
 }
 
+// On a PC without a GPU llama.cpp lists repacked weights in a row of their own
+// that has no free memory.
+func TestRepackedWeightsBelongToTheRAM(t *testing.T) {
+	const out = `{"type":"fit_memory_breakdown","data":{"unit":"MiB","rows":[{"kind":"device","name":"RPC0","free":1250,"self":200,"model":150},{"kind":"host","name":"Host","self":100,"model":89},{"kind":"buffer_type","name":"CPU_REPACK","self":21,"model":20}]}}`
+	got, err := parseBreakdown(out)
+	want := []Share{{Name: "RPC0", RPC: true, ModelMiB: 150, NeedMiB: 200, FreeMiB: 1250}, {Name: "Host", Host: true, ModelMiB: 109, NeedMiB: 121}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v %v", got, err)
+	}
+}
+
 func TestMarginsCorrectOverestimatedMemory(t *testing.T) {
 	devs := []Device{{Name: "RPC0", FreeMiB: 16000}, {Name: "RPC1", FreeMiB: 32000}, {Name: "CUDA0", FreeMiB: 8000}}
 	if got := margins(devs, map[string]uint64{"RPC1": 20000}); got != "1024,13024,1024" {
+		t.Fatal(got)
+	}
+	// --list-devices shows the GPU of this PC first, the model uses it last.
+	devs = []Device{{Name: "CUDA0", FreeMiB: 8000}, {Name: "RPC0", FreeMiB: 16000}}
+	if got := margins(devs, map[string]uint64{"RPC0": 10000}); got != "7024,1024" {
 		t.Fatal(got)
 	}
 	if margins(nil, nil) != "" {
@@ -110,7 +126,7 @@ func TestNotFitMessageNamesNumbers(t *testing.T) {
 
 func TestServerArgsStayLocal(t *testing.T) {
 	args := ServerArgs("127.0.0.1:5", "/m/Modell-Q4.gguf", 9000, 1, []string{"-c", "4096"})
-	for _, pair := range [][2]string{{"--host", "127.0.0.1"}, {"--split-mode", "layer"}, {"--fit", "off"}, {"--alias", "Modell-Q4"}, {"-c", "4096"}} {
+	for _, pair := range [][2]string{{"--host", "127.0.0.1"}, {"--split-mode", "layer"}, {"--fit", "off"}, {"--cache-ram", "0"}, {"--alias", "Modell-Q4"}, {"-c", "4096"}} {
 		i := slices.Index(args, pair[0])
 		if i < 0 || args[i+1] != pair[1] {
 			t.Errorf("%v missing in %q", pair, args)

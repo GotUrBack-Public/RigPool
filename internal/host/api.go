@@ -87,7 +87,7 @@ func (h *Host) proxy(w http.ResponseWriter, r *http.Request) {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(backend)
-			p.Out.Header.Del("Authorization")
+			p.Out.Header.Set("Authorization", "Bearer "+h.backendKey)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
