@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/GotUrBack-Public/RigPool/internal/ctl"
@@ -215,9 +214,24 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 		pcs = append(pcs, pc{addr: local.Addr, name: "dieser PC", devices: local.Devices})
 	}
 
+	exit := func(err error) error {
+		if local != nil && !local.Alive() && ctx.Err() == nil {
+			return fmt.Errorf("auf diesem PC ist ggml-rpc-server ausgefallen: %s", local.Problem())
+		}
+		return h.explainExit(ctx, client, name, st.Session.ID, err)
+	}
+
 	h.set(State{Phase: Checking, Message: "Prüfe, ob das Modell passt", Worker: name})
 	slog.Info("Worker verbunden, prüfe Speicher", "worker", name)
 	plan, opts, err := h.plan(ctx, pcs)
+	draftOff := ""
+	var notFit *llama.NotFitError
+	if local != nil && errors.As(err, &notFit) {
+		draftOff = "zusammen mit dem Draft-Modell reicht der Speicher nicht: " + notFit.Numbers()
+		local.Stop()
+		local = nil
+		plan, opts, err = h.plan(ctx, pcs[:1])
+	}
 	if err != nil {
 		// Without the worker llama.cpp fails in many ways that look like a
 		// broken or too large model. Its agent needs a moment to notice.
@@ -225,7 +239,7 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 		case <-ctx.Done():
 		case <-time.After(300 * time.Millisecond):
 		}
-		return false, h.explainExit(ctx, client, name, st.Session.ID, err)
+		return false, exit(err)
 	}
 	for _, s := range plan.Shares {
 		slog.Info("Verteilung", "wo", s.Name, "belegt", llama.GiB(s.NeedMiB), "frei", llama.GiB(s.FreeMiB))
@@ -236,13 +250,16 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	}
 	h.set(State{Phase: Loading, Message: "Modell wird geladen", Worker: name, Shares: plan.Shares})
 	slog.Info("Modell wird geladen, der Anteil des Workers geht dabei durchs Netz")
-	var draftOff atomic.Pointer[string]
+	pipeline := make(chan string, 1) // empty if it runs, else the reason
 	srv, err := proc.Start(h.Install.ServerPath, llama.ServerArgs(opts),
 		append(llama.Env(), "LLAMA_API_KEY="+h.backendKey), // or any website in this PC's browser could use it
 		func(line string) {
 			slog.Debug("llama-server", "ausgabe", line)
 			if reason, ok := llama.PipelineState(line); ok {
-				draftOff.Store(&reason)
+				select {
+				case pipeline <- reason:
+				default:
+				}
 			}
 		})
 	if err != nil {
@@ -251,22 +268,18 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	defer srv.Stop()
 
 	backend := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(opts.Port))}
-	exit := func(err error) error {
-		if local != nil && !local.Alive() && ctx.Err() == nil {
-			return fmt.Errorf("auf diesem PC ist ggml-rpc-server ausgefallen: %s", local.Problem())
-		}
-		return h.explainExit(ctx, client, name, st.Session.ID, err)
-	}
 	if err := waitHealthy(ctx, srv, backend); err != nil {
 		return false, exit(err)
 	}
 	ready := State{Phase: Ready, Message: "Bereit", Worker: name, Shares: plan.Shares}
 	if h.Draft != "" {
 		ready.Draft = modelName(h.Draft)
-		if off := draftOff.Load(); off == nil {
-			ready.DraftOff = "llama-server meldet nicht, dass es läuft"
-		} else {
-			ready.DraftOff = *off
+		if ready.DraftOff = draftOff; opts.Draft != "" {
+			select { // the line can arrive later than the answer to the health check
+			case ready.DraftOff = <-pipeline:
+			case <-time.After(2 * time.Second):
+				ready.DraftOff = "llama-server meldet nicht, dass es läuft"
+			}
 		}
 		if ready.DraftOff == "" {
 			slog.Info("Vorausraten ist an", "draft", ready.Draft)
@@ -277,11 +290,17 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	h.setReady(ready, backend)
 	slog.Info("Bereit")
 
+	var localDone <-chan struct{}
+	if local != nil {
+		localDone = local.Done()
+	}
 	select {
 	case <-ctx.Done():
 		err = context.Cause(ctx)
 	case <-srv.Done():
 		err = exit(exitError(srv))
+	case <-localDone: // llama-server would only notice with the next request
+		err = exit(nil)
 	}
 	// Publish the reason before llama-server is stopped, so that requests cut
 	// off by the stop can already name it.
@@ -332,6 +351,9 @@ func (h *Host) plan(ctx context.Context, pcs []pc) (llama.Plan, llama.ServerOpti
 		draft = &llama.Share{Name: "dieser PC, Draft-Modell", NeedMiB: onDevice + onHost, FreeMiB: hostFree}
 		if opts.DraftDevice != "" {
 			draft.FreeMiB = own.devices[0].FreeMiB
+			if onDevice > draft.FreeMiB {
+				return fail(&llama.NotFitError{Short: []llama.Share{*draft}})
+			}
 			own.devices = slices.Clone(own.devices)
 			own.devices[0].FreeMiB -= min(own.devices[0].FreeMiB, onDevice)
 		}

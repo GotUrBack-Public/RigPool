@@ -65,7 +65,8 @@ sechsmal langsamer, weil die Threads von llama.cpp aktiv aufeinander warten.
   Vorausraten Zeichen für Zeichen, mit und ohne Zufall, bei richtigen und
   falschen Treffern und nach einem Verbindungsabriss.
 - Verglichen wird mit einem geratenen Token je Schub. Bei größeren Schüben
-  rundet llama.cpp in den letzten Stellen anders, auch ohne diese Änderung.
+  rundet llama.cpp in den letzten Stellen anders, auch ohne diese Änderung. Aus
+  demselben Grund rechnen beide Seiten im Test mit gleich vielen Threads.
 
 ## Nicht geprüft
 

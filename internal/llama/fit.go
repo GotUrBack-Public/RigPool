@@ -52,11 +52,16 @@ type Plan struct {
 type NotFitError struct{ Short []Share }
 
 func (e *NotFitError) Error() string {
+	return "das Modell passt nicht in den gemeinsamen Speicher: " + e.Numbers()
+}
+
+// Numbers says for each device what is needed and what is free.
+func (e *NotFitError) Numbers() string {
 	parts := make([]string, len(e.Short))
 	for i, s := range e.Short {
 		parts[i] = fmt.Sprintf("%s braucht %s, frei sind %s", s.Name, GiB(s.NeedMiB), GiB(s.FreeMiB))
 	}
-	return "das Modell passt nicht in den gemeinsamen Speicher: " + strings.Join(parts, "; ")
+	return strings.Join(parts, "; ")
 }
 
 // GiB formats a MiB amount for people.

@@ -31,7 +31,7 @@ index 84b507d..fd67870 100644
  
      llama_context * ctx_tgt = nullptr;
 diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index 3b110be..9fdf5b2 100644
+index 3b110be..c32d87a 100644
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
 @@ -12,7 +12,7 @@
@@ -230,21 +230,22 @@ index 3b110be..9fdf5b2 100644
  
      auto it = dispatchers.find(endpoint);
      if (it != dispatchers.end()) {
-@@ -1048,6 +1141,9 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
+@@ -1048,6 +1141,10 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
      return response.result != 0;
  }
  
-+// data up to this size is copied into the request, so that the caller does not wait for the commands queued before it
++// inputs up to this size are copied into the request, so that the caller does not wait for the commands queued before it.
++// not for weights: a model with many small tensors would pile up in memory if the network is slower than the disk
 +static constexpr size_t RPC_SET_TENSOR_COPY_MAX = 4*1024*1024;
 +
  static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
      const rpc_tensor wire = serialize_tensor(tensor);
-@@ -1058,6 +1154,13 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
+@@ -1058,6 +1155,13 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
          return;
      }
      // | rpc_msg_set_tensor_req | data (size bytes) |
-+    if (size <= RPC_SET_TENSOR_COPY_MAX) {
++    if (size <= RPC_SET_TENSOR_COPY_MAX && buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
 +        rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
 +        writer.write(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
 +        writer.write_bytes(data, size);
@@ -254,7 +255,7 @@ index 3b110be..9fdf5b2 100644
      auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
      ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
  }
-@@ -1337,7 +1440,7 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
+@@ -1337,7 +1441,7 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
  }
  
  // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
@@ -263,7 +264,7 @@ index 3b110be..9fdf5b2 100644
      const uint32_t n_nodes = cgraph->n_nodes;
      std::vector<rpc_tensor> tensors;
      std::unordered_set<ggml_tensor*> visited;
-@@ -1346,7 +1449,7 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
+@@ -1346,7 +1450,7 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
      }
      const uint32_t n_tensors = tensors.size();
      rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
@@ -272,7 +273,7 @@ index 3b110be..9fdf5b2 100644
      for (uint32_t i = 0; i < n_nodes; i++) {
          writer.write(reinterpret_cast<uint64_t>(cgraph->nodes[i]));
      }
-@@ -1359,20 +1462,22 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph)
+@@ -1359,20 +1463,22 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph)
      std::lock_guard<std::mutex> lock(graph_mutex);
      GGML_ASSERT(cgraph->n_nodes > 0);
      auto & device_graph_uids = graph_uids[device];
@@ -301,7 +302,7 @@ index 3b110be..9fdf5b2 100644
          LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
          send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
      }
-@@ -1414,6 +1519,22 @@ static void ggml_backend_rpc_get_tensor_2d_async(ggml_backend_t backend, const g
+@@ -1414,6 +1520,25 @@ static void ggml_backend_rpc_get_tensor_2d_async(ggml_backend_t backend, const g
      GGML_UNUSED(backend);
  }
  
@@ -314,6 +315,9 @@ index 3b110be..9fdf5b2 100644
 +    if (from == to) {
 +        return false;
 +    }
++    if (ggml_nbytes(src) == 0) {
++        return true; // e.g. the output layer of a batch without outputs. the server would answer, but there is nothing to read
++    }
 +    from->copy_async(*to, { serialize_tensor(src), 0, ggml_nbytes(src) }, { serialize_tensor(dst), 0, 0 });
 +    return true;
 +
@@ -324,7 +328,7 @@ index 3b110be..9fdf5b2 100644
  static ggml_backend_i ggml_backend_rpc_interface = {
      /* .get_name                = */ ggml_backend_rpc_name,
      /* .free                    = */ ggml_backend_rpc_free,
-@@ -1421,7 +1542,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
+@@ -1421,7 +1546,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
      /* .get_tensor_async        = */ ggml_backend_rpc_get_tensor_async,
      /* .set_tensor_2d_async     = */ ggml_backend_rpc_set_tensor_2d_async,
      /* .get_tensor_2d_async     = */ ggml_backend_rpc_get_tensor_2d_async,
@@ -333,7 +337,7 @@ index 3b110be..9fdf5b2 100644
      /* .synchronize             = */ ggml_backend_rpc_synchronize,
      /* .graph_plan_create       = */ NULL,
      /* .graph_plan_free         = */ NULL,
-@@ -3034,7 +3155,7 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
+@@ -3034,7 +3159,7 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
          return;
      }
  
@@ -342,7 +346,7 @@ index 3b110be..9fdf5b2 100644
      std::vector<uint8_t> response(graph->n_nodes);
      dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
  
-@@ -3292,6 +3413,12 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
+@@ -3292,6 +3417,12 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
      if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
          return (void *)ggml_backend_rpc_start_server;
      }
@@ -593,7 +597,7 @@ index 2655dd4..deb6fe0 100644
  LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..7ed5161 100644
+index 5fddbbf..99e067e 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1047,6 +1047,78 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
@@ -718,7 +722,7 @@ index 5fddbbf..7ed5161 100644
      bool process_token(completion_token_output & result, server_slot & slot) {
          // remember which tokens were sampled - used for repetition penalties during sampling
          const std::string token_str = result.text_to_send;
-@@ -3560,6 +3647,347 @@ private:
+@@ -3560,6 +3647,355 @@ private:
          return false;
      }
  
@@ -859,7 +863,12 @@ index 5fddbbf..7ed5161 100644
 +        queue_tasks.yield_to_queue([&]() {
 +            llama_set_output_slot(ctx_tgt, out_slot);
 +            p.set_cancellable(true);
-+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, p.batch.get());
++            try {
++                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, p.batch.get());
++            } catch (...) {
++                p.set_cancellable(false);
++                throw;
++            }
 +            p.set_cancellable(false);
 +        });
 +
@@ -1045,9 +1054,12 @@ index 5fddbbf..7ed5161 100644
 +        pipeline.cancel();
 +        pipeline.runs.clear();
 +
++        // the draft model has to forget them now, after a pause the wrong tokens would no longer be at the end
 +        const auto & slot = *pipeline.slot;
-+        if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, slot.prompt.tokens.pos_next(), -1)) {
-+            GGML_ABORT("failed to remove sequence %d\n", slot.id);
++        for (auto * ctx : { ctx_tgt, ctx_dft }) {
++            if (!llama_memory_seq_rm(llama_get_memory(ctx), slot.id, slot.prompt.tokens.pos_next(), -1)) {
++                GGML_ABORT("failed to remove sequence %d\n", slot.id);
++            }
 +        }
 +    }
 +
@@ -1066,7 +1078,7 @@ index 5fddbbf..7ed5161 100644
      void update_slots() {
  #ifdef DEBUG_TIMINGS
          static int64_t t_prev = 0;
-@@ -3602,6 +4030,16 @@ private:
+@@ -3602,6 +4038,16 @@ private:
              }
          }
  
@@ -1083,7 +1095,7 @@ index 5fddbbf..7ed5161 100644
          try {
              scoped_timer t(t_pre_decode, n_pre_decode);
              pre_decode();
-@@ -3884,7 +4322,8 @@ private:
+@@ -3884,7 +4330,8 @@ private:
                  const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                  const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
  
@@ -1093,7 +1105,7 @@ index 5fddbbf..7ed5161 100644
  
                  if (n_draft_max > 0) {
                      GGML_ASSERT(slot.can_speculate());
-@@ -4813,11 +5252,6 @@ private:
+@@ -4813,11 +5260,6 @@ private:
              }
          });
  

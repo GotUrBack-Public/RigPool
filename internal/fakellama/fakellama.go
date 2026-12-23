@@ -28,7 +28,8 @@ type Behaviour struct {
 	NeedRPC    int // MiB the model needs on the worker
 	NeedHost   int // MiB the model needs in the main PC's RAM
 	FitFails   bool
-	RPCCrashes bool // ggml-rpc-server dies at start
+	RPCCrashes bool          // ggml-rpc-server dies at start
+	RPCLives   time.Duration // ggml-rpc-server dies after this time
 	Loading    time.Duration
 	PlanTime   time.Duration // the plan fails if the worker is gone afterwards
 	SlowStart  time.Duration // before llama-server connects to the worker
@@ -141,6 +142,12 @@ func rpcServer(b Behaviour) {
 	if b.RPCCrashes {
 		fmt.Fprintln(os.Stderr, "/src/fake.cpp:1: kein Treiber gefunden")
 		os.Exit(1)
+	}
+	if b.RPCLives > 0 {
+		time.AfterFunc(b.RPCLives, func() {
+			fmt.Fprintln(os.Stderr, "/src/fake.cpp:2: Treiber abgestürzt")
+			os.Exit(1)
+		})
 	}
 	fmt.Println("Starting RPC server v12.0.0\nDevices:\n  CPU: Testprozessor (16000 MiB, 16000 MiB free)\n  transport      : TCP")
 	ln, err := net.Listen("tcp4", net.JoinHostPort(arg("-H"), arg("-p")))

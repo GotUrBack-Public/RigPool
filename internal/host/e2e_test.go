@@ -4,15 +4,20 @@ import (
 	"bufio"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/GotUrBack-Public/RigPool/internal/fakellama"
 	"github.com/GotUrBack-Public/RigPool/internal/llama"
+	"github.com/GotUrBack-Public/RigPool/internal/proc"
 )
 
 // TestRealLlama runs the pool with real llama.cpp programs and a real model.
@@ -149,6 +154,8 @@ func TestRealSpeculation(t *testing.T) {
 		// Guesses of one token keep every batch at the same size. Longer ones
 		// may round differently in the last digits, which is not an error.
 		p.host.Draft, p.host.DraftMax = draft, 1
+		// The same is true for the number of threads.
+		p.workerCPUs, _ = shareThreads(runtime.NumCPU())
 		p.host.BeatEvery, p.host.BeatTimeout = 0, 0
 		p.startWorker(t)
 		p.startHost(t)
@@ -186,7 +193,11 @@ func TestRealSpeculation(t *testing.T) {
 		r.Content = raw.Choices[0].Message.Content
 		return r
 	}
-	questions := []string{"Count from one to thirty.", "Tell me a story about a lighthouse.", "Write a Python function that reverses a list."}
+	questions := []string{
+		"Count from one to thirty.", "Tell me a story about a lighthouse.",
+		// longer than one physical batch of 512 tokens
+		"Write a Python function that sorts these words: " + strings.Repeat("zebra apple mouse banana lemon ", 120),
+	}
 
 	var want []string
 	t.Run("without", func(t *testing.T) {
@@ -229,6 +240,50 @@ func TestRealSpeculation(t *testing.T) {
 			t.Errorf("different answer after recovery: %q", r.Content)
 		}
 	})
+}
+
+// TestRealEmptyTensor gives the second stage only the output layer. In a long
+// prompt most batches have no output, so an empty tensor goes to that stage.
+func TestRealEmptyTensor(t *testing.T) {
+	dir, model := os.Getenv("RIGPOOL_E2E_PATCHED_DIR"), os.Getenv("RIGPOOL_E2E_DRAFT")
+	if dir == "" || model == "" {
+		t.Skip("RIGPOOL_E2E_PATCHED_DIR and RIGPOOL_E2E_DRAFT are not set")
+	}
+	inst, err := llama.Find(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := llama.FreePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := llama.ServerOptions{Model: model, Port: port, Parallel: 1, Plan: []string{"-c", "1024", "-ub", "32", "-ngl", "99", "-ts", "30,1"}}
+	for range 2 {
+		s, err := inst.StartRPC(t.Context(), llama.RPCOptions{Devices: "CPU", Threads: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Stop()
+		o.RPC = append(o.RPC, s.Addr)
+	}
+	srv, err := proc.Start(inst.ServerPath, llama.ServerArgs(o), llama.Env(), func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	backend := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	if err := waitHealthy(t.Context(), srv, backend); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"n_predict":4,"prompt":"` + strings.Repeat("Once upon a time. ", 20) + `"}`
+	resp, err := http.Post(backend.JoinPath("completion").String(), "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("%v: %q", err, srv.LastLines())
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatal(resp.Status)
+	}
 }
 
 func (p *pool) waitReady(t *testing.T) State {

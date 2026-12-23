@@ -98,6 +98,23 @@ func TestStrangerIsRejectedByWorker(t *testing.T) {
 	}
 }
 
+// net/http reads and writes at the same time. If the refusal is read first, it
+// closes the connection, and the failed write is what the caller gets to see.
+func TestRejectionIsNotLostWhenWritingFails(t *testing.T) {
+	main, worker, stranger := newID(t), newID(t), newID(t)
+	c, err := Dial(t.Context(), startServer(t, worker, main.ID), stranger, worker.ID, ProtoControl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Read(make([]byte, 1)); !IsRejection(err) {
+		t.Fatalf("read: %v", err)
+	}
+	c.Close()
+	if _, err := c.Write([]byte("x")); !IsRejection(err) {
+		t.Fatalf("write: %v", err)
+	}
+}
+
 func TestFakeWorkerIsRejectedByMain(t *testing.T) {
 	main, worker, fake := newID(t), newID(t), newID(t)
 	addr := startServer(t, fake, main.ID)
