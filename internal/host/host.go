@@ -52,6 +52,9 @@ type State struct {
 	// Draft is the model that guesses ahead, DraftOff says why it does not.
 	Draft    string `json:"draft,omitempty"`
 	DraftOff string `json:"draft_off,omitempty"`
+	// Compress is the format of the activations between the PCs.
+	Compress    string `json:"compress,omitempty"`
+	CompressWhy string `json:"compress_why,omitempty"`
 }
 
 // Host is the main PC.
@@ -63,6 +66,8 @@ type Host struct {
 	Model      string
 	Draft      string // small model that guesses ahead, empty to switch it off
 	DraftMax   int    // upper limit for one guess, 0 for the default
+	Compress   string // CompressAuto or one of llama's formats
+	Patched    bool   // llama.cpp has RigPool's patch
 	Ctx        int
 	Parallel   int
 	APIKey     string
@@ -149,6 +154,25 @@ func (h *Host) defaults() {
 		h.RetryMax = 30 * time.Second
 	}
 	h.instance, h.backendKey = rand.Text(), rand.Text()
+}
+
+const unconfirmed = "llama-server meldet nicht, dass es läuft"
+
+// offer keeps the first message, await waits a moment for it.
+func offer[T any](c chan<- T, message T) {
+	select {
+	case c <- message:
+	default:
+	}
+}
+
+func await[T any](c <-chan T) (message T, ok bool) {
+	select {
+	case message = <-c:
+		return message, true
+	case <-time.After(2 * time.Second):
+		return message, false
+	}
 }
 
 // session is one complete life of the pool, from connecting to failure.
@@ -250,18 +274,21 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	}
 	h.set(State{Phase: Loading, Message: "Modell wird geladen", Worker: name, Shares: plan.Shares})
 	slog.Info("Modell wird geladen, der Anteil des Workers geht dabei durchs Netz")
+	wire, wireWhy := h.compression(st.Link)
+	opts.Wire = wire
+	// What llama-server says about itself. The lines can arrive later than the
+	// answer to the health check.
 	pipeline := make(chan string, 1) // empty if it runs, else the reason
-	srv, err := proc.Start(h.Install.ServerPath, llama.ServerArgs(opts),
-		append(llama.Env(), "LLAMA_API_KEY="+h.backendKey), // or any website in this PC's browser could use it
-		func(line string) {
-			slog.Debug("llama-server", "ausgabe", line)
-			if reason, ok := llama.PipelineState(line); ok {
-				select {
-				case pipeline <- reason:
-				default:
-				}
-			}
-		})
+	wireUse := make(chan llama.WireUse, 1)
+	srv, err := proc.Start(h.Install.ServerPath, llama.ServerArgs(opts), llama.ServerEnv(opts, h.backendKey), func(line string) {
+		slog.Debug("llama-server", "ausgabe", line)
+		if reason, ok := llama.PipelineState(line); ok {
+			offer(pipeline, reason)
+		}
+		if got, ok := llama.WireState(line); ok {
+			offer(wireUse, got)
+		}
+	})
 	if err != nil {
 		return false, fmt.Errorf("llama-server startet nicht: %w", err)
 	}
@@ -271,14 +298,24 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	if err := waitHealthy(ctx, srv, backend); err != nil {
 		return false, exit(err)
 	}
-	ready := State{Phase: Ready, Message: "Bereit", Worker: name, Shares: plan.Shares}
+	ready := State{Phase: Ready, Message: "Bereit", Worker: name, Shares: plan.Shares, Compress: wire, CompressWhy: wireWhy}
+	if wire != llama.WireOff {
+		if use, ok := await(wireUse); !ok {
+			ready.Compress, ready.CompressWhy = llama.WireOff, unconfirmed+". Vielleicht ist das Zusatzpaket zu alt"
+		} else if ready.Compress = use.Format; use.Format != wire {
+			ready.CompressWhy = wire + " geht mit diesem Modell oder Gerät nicht"
+		} else if use.Partly {
+			ready.CompressWhy += ", an manchen Stellen nicht möglich"
+		}
+	}
+	slog.Info("Kompression zwischen den PCs", "format", ready.Compress, "grund", ready.CompressWhy)
 	if h.Draft != "" {
 		ready.Draft = modelName(h.Draft)
 		if ready.DraftOff = draftOff; opts.Draft != "" {
-			select { // the line can arrive later than the answer to the health check
-			case ready.DraftOff = <-pipeline:
-			case <-time.After(2 * time.Second):
-				ready.DraftOff = "llama-server meldet nicht, dass es läuft"
+			if reason, ok := await(pipeline); ok {
+				ready.DraftOff = reason
+			} else {
+				ready.DraftOff = unconfirmed
 			}
 		}
 		if ready.DraftOff == "" {
@@ -384,6 +421,9 @@ func (h *Host) plan(ctx context.Context, pcs []pc) (llama.Plan, llama.ServerOpti
 			}
 		}
 		owner[d.Name] = i
+		if i == 0 {
+			opts.WireDevices = append(opts.WireDevices, d.Name)
+		}
 		devs = append(devs, d)
 		seen[i]++
 	}

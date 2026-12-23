@@ -3,8 +3,8 @@
 RigPool verbindet normale PCs im selben LAN, damit ein großes Sprachmodell
 läuft, das auf keinen der PCs allein passt. Gerechnet wird mit
 [llama.cpp](https://github.com/ggml-org/llama.cpp), unverändert bis auf ein
-Zusatzpaket, das nur für das [Vorausraten](#vorausraten) nötig ist. RigPool
-kümmert sich um die sichere Verbindung, die Speicherprüfung und um Ausfälle.
+Zusatzpaket, das nur für [Vorausraten](#vorausraten) und
+[Kompression](#kompression-zwischen-den-pcs) nötig ist. RigPool kümmert sich um die sichere Verbindung, die Speicherprüfung und um Ausfälle.
 
 **Mehr Speicher, nicht mehr Tempo.** Die PCs rechnen bei jedem Token
 nacheinander. Vorausraten kann diesen Verlust verkleinern. Passt ein Modell schon auf einen PC, ist es dort allein fast
@@ -109,6 +109,38 @@ Abschalten mit `--speculate=false`. Gut zu wissen:
 - Ob es schneller wird, hängt von Modell, Text und PCs ab. Gemessen ist das auf
   echten PCs noch nicht. Raten, Hauptrechner und Worker brauchen eigene
   Rechenleistung: Teilen sie sich einen Prozessor, wird es langsamer.
+
+## Kompression zwischen den PCs
+
+An der Grenze zwischen zwei PCs wandern Zwischenergebnisse durchs Netz. Mit dem
+Zusatzpaket (siehe [Vorausraten](#vorausraten), nur auf dem Hauptrechner)
+verkleinert RigPool sie nach einer festen Regel. Die langsamere Verbindung der
+beiden PCs entscheidet:
+
+| Verbindung | Format | Größe |
+|---|---|---|
+| ab 10 Gbit/s | unverändert | 100 % |
+| 1 bis unter 10 Gbit/s, oder unbekannt | float16 | 50 % |
+| WLAN, oder unter 1 Gbit/s | int8 mit einer Skalierung je 32 Werte | 27 % |
+
+Selbst festlegen mit `--compress off`, `float16` oder `int8`, zurück zur Regel
+mit `--compress auto`. Umgerechnet wird auf der Grafikkarte, bevor die Daten in
+den RAM kopiert werden. Was gerade gilt und warum, steht in `/rigpool/status`.
+
+- float16 ändert die berechneten Wahrscheinlichkeiten kaum, int8 etwas mehr. Bei
+  längeren Antworten kann der Text trotzdem anders weitergehen, sobald zwei
+  Token fast gleich wahrscheinlich sind. Wer das nicht möchte, nimmt
+  `--compress off`.
+- Nicht jedes Modell lässt es an jeder Stelle zu, zum Beispiel wenn ein Teil der
+  letzten Schicht des Workers woanders liegt. Dort bleibt es unkomprimiert, und
+  der Status sagt es.
+- Spürbar ist der Gewinn vor allem beim Einlesen langer Prompts. Beim Schreiben
+  der Antwort zählt eher die Verzögerung des Netzes.
+- Komprimiert werden nur die Zwischenergebnisse, nicht die Bewertung aller
+  möglichen Token am Schluss. Rechnet der Worker die letzte Schicht, kommt sie je
+  Token unverändert zurück. Bei großem Wortschatz ist das ein halbes MiB.
+- Virtuelle Netzwerkkarten (Hyper-V, VPN) und WLAN-Brücken melden oft eine
+  falsche Geschwindigkeit. Dann das Format selbst festlegen.
 
 ## Wenn etwas ausfällt
 

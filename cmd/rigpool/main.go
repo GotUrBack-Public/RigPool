@@ -202,6 +202,7 @@ type startSettings struct {
 	Model    string `json:"model"`
 	Draft    string `json:"draft"`
 	Guess    bool   `json:"speculate"`
+	Compress string `json:"compress"`
 	Ctx      int    `json:"ctx"`
 	Parallel int    `json:"parallel"`
 	API      string `json:"api"`
@@ -210,13 +211,14 @@ type startSettings struct {
 }
 
 func cmdStart(ctx context.Context, args []string) error {
-	s := startSettings{Guess: true, Ctx: 8192, Parallel: 1, API: "127.0.0.1:8080"}
+	s := startSettings{Guess: true, Compress: host.CompressAuto, Ctx: 8192, Parallel: 1, API: "127.0.0.1:8080"}
 	o := newOptions("start")
 	o.StringVar(&s.Worker, "worker", s.Worker, "IP-Adresse des Workers, z. B. 192.168.1.20")
 	o.StringVar(&s.WorkerID, "worker-id", s.WorkerID, "Geräte-ID des Workers (dort: rigpool id)")
 	o.StringVar(&s.Model, "model", s.Model, "GGUF-Datei, liegt nur auf diesem PC")
 	o.StringVar(&s.Draft, "draft", s.Draft, "kleines GGUF-Modell aus derselben Familie, das Token vorausrät, damit alle PCs gleichzeitig rechnen")
 	o.BoolVar(&s.Guess, "speculate", s.Guess, "Vorausraten mit --draft, abschalten mit --speculate=false")
+	o.StringVar(&s.Compress, "compress", s.Compress, "Zwischenergebnisse zwischen den PCs verkleinern: auto (nach Netzwerk), float16, int8, off")
 	o.IntVar(&s.Ctx, "ctx", s.Ctx, "Kontextlänge in Token")
 	o.IntVar(&s.Parallel, "parallel", s.Parallel, "gleichzeitige Anfragen, sie teilen sich den Kontext")
 	o.StringVar(&s.API, "api", s.API, "Adresse der API")
@@ -262,12 +264,22 @@ func cmdStart(ctx context.Context, args []string) error {
 	if v.Outdated() {
 		slog.Warn("Diese llama.cpp-Version ist älter als die getestete und hat bekannte Sicherheitslücken", "gefunden", v, "empfohlen", llama.Recommended)
 	}
+	if s.Compress, err = host.ParseCompress(s.Compress); err != nil {
+		return err
+	}
+	patched, err := inst.Patched(ctx)
+	if err != nil {
+		return err
+	}
+	if !patched && s.Compress != host.CompressAuto && s.Compress != llama.WireOff {
+		return fmt.Errorf("--compress %s braucht auf diesem PC das Zusatzpaket von RigPool für llama.cpp %s, siehe README. Ohne: --compress off", s.Compress, llama.Recommended)
+	}
 	draft := ""
 	if s.Guess && s.Draft != "" {
 		if s.Draft, err = filepath.Abs(s.Draft); err != nil {
 			return err
 		}
-		if err := checkDraft(ctx, inst, s.Model, s.Draft); err != nil {
+		if err := checkDraft(patched, s.Model, s.Draft); err != nil {
 			return err
 		}
 		draft = s.Draft
@@ -292,21 +304,20 @@ func cmdStart(ctx context.Context, args []string) error {
 	fmt.Printf("API: http://%s/v1  Beenden mit Strg+C.\n", ln.Addr())
 	h := &host.Host{
 		Install: inst, Self: self, WorkerAddr: s.Worker, WorkerID: workerID,
-		Model: s.Model, Draft: draft, Ctx: s.Ctx, Parallel: s.Parallel, APIKey: key,
+		Model: s.Model, Draft: draft, Compress: s.Compress, Patched: patched, Ctx: s.Ctx, Parallel: s.Parallel, APIKey: key,
 	}
 	return h.Run(ctx, ln)
 }
 
-func checkDraft(ctx context.Context, inst llama.Install, model, draft string) error {
+func checkDraft(patched bool, model, draft string) error {
 	if err := llama.CheckModel(draft); err != nil {
 		return fmt.Errorf("--draft: %w", err)
 	}
 	if err := llama.SameTokenizer(model, draft); err != nil {
 		return err
 	}
-	ok, err := inst.CanPipeline(ctx)
-	if err == nil && !ok {
-		err = fmt.Errorf("Vorausraten braucht auf diesem PC das Zusatzpaket von RigPool für llama.cpp %s, siehe README. Ohne: --speculate=false", llama.Recommended)
+	if !patched {
+		return fmt.Errorf("Vorausraten braucht auf diesem PC das Zusatzpaket von RigPool für llama.cpp %s, siehe README. Ohne: --speculate=false", llama.Recommended)
 	}
-	return err
+	return nil
 }

@@ -81,7 +81,7 @@ func look(dir string) (in Install, missing string) {
 // The two GGML_RPC_NO_* switches keep llama.cpp from opening connections that
 // bypass the tunnel.
 func Env() []string {
-	return proc.CleanEnv([]string{"LLAMA_ARG_", "LLAMA_API_KEY=", "GGML_RPC_NO_"},
+	return proc.CleanEnv([]string{"LLAMA_ARG_", "LLAMA_API_KEY=", wireVar, "GGML_RPC_NO_"},
 		"GGML_RPC_NO_COMM=1", "GGML_RPC_NO_RDMA=1", "GGML_NO_BACKTRACE=1")
 }
 
@@ -202,6 +202,15 @@ type ServerOptions struct {
 	DraftDevice  string // empty for the CPU
 	DraftThreads int
 	DraftMax     int // upper limit of the draft length, 0 for the default
+
+	Wire        string   // format of the activations between the PCs
+	WireDevices []string // the devices of other PCs
+}
+
+// ServerEnv is the environment for llama-server. The key keeps other programs
+// and any website in this PC's browser from using it.
+func ServerEnv(o ServerOptions, key string) []string {
+	return append(append(Env(), "LLAMA_API_KEY="+key), wireEnv(o.Wire, o.WireDevices)...)
 }
 
 // ServerArgs is the llama-server command line.
@@ -240,8 +249,8 @@ func deviceOrNone(name string) string { return cmp.Or(name, "none") }
 // pipelineFlag comes from RigPool's patch, see the directory llama.cpp.
 const pipelineFlag = "--spec-draft-pipeline"
 
-// CanPipeline reports whether llama-server has RigPool's patch.
-func (in Install) CanPipeline(ctx context.Context) (bool, error) {
+// Patched reports whether llama-server has RigPool's patch.
+func (in Install) Patched(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	out, errOut, err := proc.Run(ctx, in.ServerPath, []string{"--help"}, Env())

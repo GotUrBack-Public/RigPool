@@ -14,6 +14,7 @@ import (
 	"github.com/GotUrBack-Public/RigPool/internal/identity"
 	"github.com/GotUrBack-Public/RigPool/internal/link"
 	"github.com/GotUrBack-Public/RigPool/internal/llama"
+	"github.com/GotUrBack-Public/RigPool/internal/netif"
 )
 
 // Paths of the control protocol.
@@ -35,6 +36,8 @@ type Status struct {
 	Llama      llama.Version `json:"llama"`
 	FreeRAMMiB uint64        `json:"free_ram_mib"`
 	Session    *Session      `json:"session,omitempty"`
+	// Link is the network card through which the main PC reached this one.
+	Link netif.Speed `json:"link"`
 }
 
 // Session is one run of ggml-rpc-server, reserved for the main PC.

@@ -19,6 +19,7 @@ import (
 	"github.com/GotUrBack-Public/RigPool/internal/identity"
 	"github.com/GotUrBack-Public/RigPool/internal/link"
 	"github.com/GotUrBack-Public/RigPool/internal/llama"
+	"github.com/GotUrBack-Public/RigPool/internal/netif"
 	"github.com/GotUrBack-Public/RigPool/internal/sysmem"
 )
 
@@ -96,7 +97,7 @@ func (a *Agent) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+ctl.PathStatus, func(w http.ResponseWriter, r *http.Request) {
 		a.seen(r.Header.Get(ctl.HeaderInstance))
-		reply(w, http.StatusOK, a.status())
+		reply(w, http.StatusOK, a.status(r))
 	})
 	mux.HandleFunc("POST "+ctl.PathSession, func(w http.ResponseWriter, r *http.Request) {
 		if err := a.begin(r.Context(), r.Header.Get(ctl.HeaderInstance)); err != nil {
@@ -104,7 +105,7 @@ func (a *Agent) handler() http.Handler {
 			reply(w, http.StatusInternalServerError, ctl.Failure{Error: err.Error()})
 			return
 		}
-		reply(w, http.StatusOK, a.status())
+		reply(w, http.StatusOK, a.status(r))
 	})
 	mux.HandleFunc("DELETE "+ctl.PathSession, func(w http.ResponseWriter, r *http.Request) {
 		a.startMu.Lock()
@@ -112,7 +113,7 @@ func (a *Agent) handler() http.Handler {
 			slog.Info("Hauptrechner hat sich abgemeldet, Speicher ist wieder frei")
 		}
 		a.startMu.Unlock()
-		reply(w, http.StatusOK, a.status())
+		reply(w, http.StatusOK, a.status(r))
 	})
 	return mux
 }
@@ -146,10 +147,13 @@ func (a *Agent) busy(instance string) bool {
 	return a.session != nil && a.session.owner != instance && time.Since(a.lastSeen) < a.MainTimeout/2
 }
 
-func (a *Agent) status() ctl.Status {
+func (a *Agent) status(r *http.Request) ctl.Status {
 	st := ctl.Status{OS: runtime.GOOS}
 	st.Hostname, _ = os.Hostname()
 	st.FreeRAMMiB, _ = a.FreeRAM()
+	if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		st.Link, _ = netif.Of(local) // stays unknown on errors
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st.Llama = a.version

@@ -160,4 +160,4 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             for v in RIGPOOL_E2E_PATCHED_DIR RIGPOOL_E2E_TARGET RIGPOOL_E2E_DRAFT; do export "$v=$(cygpath -w "${!v}")"; done
           fi
-          go test -count=1 -v -run 'RealSpeculation|RealEmptyTensor' ./internal/host
+          go test -count=1 -v -run 'RealSpeculation|RealEmptyTensor|RealCompression' ./internal/host
