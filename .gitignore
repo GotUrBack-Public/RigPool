@@ -2,3 +2,5 @@
 /rigpool.exe
 /dist/
 *.gguf
+/e2e/
+/llama/

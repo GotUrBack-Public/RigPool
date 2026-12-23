@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_BUILD: b13368
+  MODEL_URL: https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf
+  MODEL_SHA256: 2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: bin-ubuntu-x64.tar.gz
+            sha256: 20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83
+          - os: windows-latest
+            archive: bin-win-cpu-x64.zip
+            sha256: 6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Formatting
+        if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+        env:
+          GORACE: atexit_sleep_ms=0
+
+      # The same official packages that users download.
+      - uses: actions/cache@v6
+        with:
+          path: e2e
+          key: e2e-${{ env.LLAMA_BUILD }}-${{ matrix.archive }}-${{ env.MODEL_SHA256 }}
+      - name: Fetch llama.cpp and a small model
+        run: |
+          mkdir -p e2e && cd e2e
+          [ -f llama ] || curl -fsSL --retry 3 -o llama "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/llama-$LLAMA_BUILD-${{ matrix.archive }}"
+          [ -f model.gguf ] || curl -fsSL --retry 3 -o model.gguf "$MODEL_URL"
+          printf '%s  llama\n%s  model.gguf\n' "${{ matrix.sha256 }}" "$MODEL_SHA256" | sha256sum -c -
+      - name: Unpack
+        run: |
+          mkdir llama
+          case "${{ matrix.archive }}" in
+            *.zip) unzip -q e2e/llama -d llama ;;
+            *) tar -xzf e2e/llama -C llama ;;
+          esac
+      - name: Real llama.cpp, including an unplugged cable
+        run: |
+          rpc=$(find "$PWD/llama" -name 'ggml-rpc-server*' -type f | head -n 1)
+          test -n "$rpc" || { echo "package has no ggml-rpc-server"; find llama | head -100; exit 1; }
+          export RIGPOOL_E2E_LLAMA_DIR=$(dirname "$rpc") RIGPOOL_E2E_MODEL=$PWD/e2e/model.gguf
+          if [ "$RUNNER_OS" = Windows ]; then
+            RIGPOOL_E2E_LLAMA_DIR=$(cygpath -w "$RIGPOOL_E2E_LLAMA_DIR") RIGPOOL_E2E_MODEL=$(cygpath -w "$RIGPOOL_E2E_MODEL")
+          fi
+          go test -count=1 -v -run RealLlama ./internal/host
