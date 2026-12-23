@@ -36,6 +36,7 @@ type Behaviour struct {
 	Unpatched  bool          // llama-server without RigPool's patch
 	NeedDraft  int           // MiB the draft model needs in the main PC's RAM
 	DraftOff   string        // reason why llama-server does not guess ahead
+	NoInt8     bool          // the devices cannot convert to int8
 }
 
 const configName = "fake.json"
@@ -231,6 +232,17 @@ func server(b Behaviour) {
 			state = "is not available: " + b.DraftOff
 		}
 		fmt.Fprintln(os.Stderr, "0.00.000.002 I srv  pipeline_ini: pipelined speculative decoding "+state)
+	}
+	var used []string
+	for _, pair := range strings.FieldsFunc(os.Getenv("LLAMA_RPC_COMPRESS"), func(r rune) bool { return r == ',' }) {
+		dev, format, _ := strings.Cut(pair, "=")
+		if b.NoInt8 && format == "q8_0" {
+			format = "f16"
+		}
+		used = append(used, fmt.Sprintf("%s (CPU -> %s)", format, dev))
+	}
+	if used != nil {
+		fmt.Fprintln(os.Stderr, "0.00.000.003 W init_wire: activations travel as "+strings.Join(used, ", "))
 	}
 	start := time.Now()
 	mux := http.NewServeMux()

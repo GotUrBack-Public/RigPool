@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -144,7 +147,7 @@ func TestRealSpeculation(t *testing.T) {
 	if err := llama.SameTokenizer(model, draft); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := inst.CanPipeline(t.Context()); err != nil || !ok {
+	if ok, err := inst.Patched(t.Context()); err != nil || !ok {
 		t.Fatalf("not the patched llama.cpp: %v", err)
 	}
 	start := func(t *testing.T, draft string) *pool {
@@ -283,6 +286,136 @@ func TestRealEmptyTensor(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatal(resp.Status)
+	}
+}
+
+// TestRealCompression checks that smaller activations need less network and
+// change the answers only a little.
+func TestRealCompression(t *testing.T) {
+	dir, draft := os.Getenv("RIGPOOL_E2E_PATCHED_DIR"), os.Getenv("RIGPOOL_E2E_DRAFT")
+	if dir == "" || draft == "" {
+		t.Skip("RIGPOOL_E2E_PATCHED_DIR and RIGPOOL_E2E_DRAFT are not set")
+	}
+	inst, err := llama.Find(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With a quantized model the CPU rounds its own intermediate results so
+	// coarsely that it would hide what the compression does.
+	model := filepath.Join(t.TempDir(), "f16.gguf")
+	quantize := filepath.Join(dir, "llama-quantize"+filepath.Ext(inst.ServerPath))
+	if out, err := exec.Command(quantize, "--allow-requantize", draft, model, "F16").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+
+	type token struct {
+		Token   string
+		Logprob float64
+		Top     []token `json:"top_logprobs"`
+	}
+	type result struct {
+		texts  []string
+		firsts []token
+		bytes  int64
+	}
+	questions := []string{
+		"What is the capital of France?", "Name three colors.", "What is two plus two?", "Who wrote Hamlet?",
+		"Repeat this text: " + strings.Repeat("The quick brown fox jumps over the lazy dog. ", 60),
+	}
+	run := func(t *testing.T, wire, draft string) (r result) {
+		p := setup(t, fakellama.Behaviour{}, fakellama.Behaviour{})
+		p.host.Install, p.workerInst = inst, inst
+		p.host.Model, p.host.Ctx = model, 1024
+		p.host.Compress, p.host.Patched = wire, true
+		p.host.Draft, p.host.DraftMax = draft, 1
+		p.host.BeatEvery, p.host.BeatTimeout = 0, 0
+		if draft == "" { // else both PCs have a part anyway
+			p.workerRAM = func() (uint64, error) { return 1024 + 300, nil }
+		}
+		p.startWorker(t)
+		p.startHost(t)
+		s := p.waitReady(t)
+		if s.Compress != wire || s.DraftOff != "" {
+			t.Fatalf("%+v", s)
+		}
+		// Otherwise only the embeddings of the tokens would travel.
+		if s.Shares[0].ModelMiB < 50 || s.Shares[1].ModelMiB < 80 {
+			t.Fatalf("the model is not cut in the middle: %+v", s.Shares)
+		}
+		before := p.cable.bytes.Load()
+		for _, q := range questions {
+			body, _ := json.Marshal(map[string]any{
+				"messages":   []map[string]string{{"role": "user", "content": q}},
+				"max_tokens": 12, "temperature": 0, "logprobs": true, "top_logprobs": 5, "cache_prompt": false,
+			})
+			c := &http.Client{Timeout: 2 * time.Minute}
+			resp, err := c.Post(p.url+"/v1/chat/completions", "application/json", strings.NewReader(string(body)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var raw struct {
+				Choices []struct {
+					Message  struct{ Content string }
+					Logprobs struct{ Content []token }
+				}
+			}
+			err = json.NewDecoder(resp.Body).Decode(&raw)
+			resp.Body.Close()
+			if err != nil || len(raw.Choices) != 1 || len(raw.Choices[0].Logprobs.Content) == 0 {
+				t.Fatalf("no answer: %+v %v", raw, err)
+			}
+			r.texts = append(r.texts, raw.Choices[0].Message.Content)
+			r.firsts = append(r.firsts, raw.Choices[0].Logprobs.Content[0])
+		}
+		r.bytes = p.cable.bytes.Load() - before
+		t.Logf("%d KiB, %q", r.bytes>>10, r.texts)
+		return r
+	}
+	// compare looks at the probabilities (their logarithms) of the likely first tokens.
+	compare := func(t *testing.T, want, got result, limit float64) {
+		worst := 0.0
+		for i := range questions {
+			// Another token may win only if both were about equally likely.
+			gap := math.Inf(1)
+			for _, a := range want.firsts[i].Top {
+				if a.Token == got.firsts[i].Token {
+					gap = want.firsts[i].Logprob - a.Logprob
+				}
+				for _, b := range got.firsts[i].Top {
+					if a.Token == b.Token && a.Logprob > -5 {
+						worst = max(worst, math.Abs(a.Logprob-b.Logprob))
+					}
+				}
+			}
+			if gap > 2*limit {
+				t.Errorf("answer %d starts with %q instead of %q", i, got.firsts[i].Token, want.firsts[i].Token)
+			}
+		}
+		t.Logf("probabilities differ by %.4f at most", worst)
+		if worst > limit {
+			t.Errorf("more than %v", limit)
+		}
+	}
+
+	var off result
+	if !t.Run("off", func(t *testing.T) { off = run(t, llama.WireOff, "") }) {
+		return
+	}
+	sizes := []int64{off.bytes}
+	for _, c := range []struct {
+		wire, draft string
+		limit       float64
+	}{{llama.WireFloat16, "", 0.03}, {llama.WireInt8, "", 0.5}, {llama.WireInt8, draft, 0.5}} {
+		t.Run(c.wire+map[bool]string{true: " while guessing"}[c.draft != ""], func(t *testing.T) {
+			got := run(t, c.wire, c.draft)
+			compare(t, off, got, c.limit)
+			if c.draft == "" {
+				if got.bytes >= sizes[len(sizes)-1] {
+					t.Errorf("%d bytes, that is not less than %d", got.bytes, sizes[len(sizes)-1])
+				}
+				sizes = append(sizes, got.bytes)
+			}
+		})
 	}
 }
 

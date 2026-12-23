@@ -74,6 +74,9 @@ func TestSessionCarriesRPC(t *testing.T) {
 	if err != nil || st.Session != nil || st.Llama.Commit != "7b923e6" || st.FreeRAMMiB == 0 {
 		t.Fatalf("%+v %v", st, err)
 	}
+	if !st.Link.Loopback {
+		t.Errorf("the worker does not say how it is connected: %+v", st.Link)
+	}
 	st, err = r.client.StartSession(t.Context())
 	if err != nil {
 		t.Fatal(err)

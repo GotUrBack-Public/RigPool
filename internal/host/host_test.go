@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ type cable struct {
 	target  string
 	cut     bool
 	plugged *sync.Cond
+	bytes   atomic.Int64 // everything that went through
 }
 
 func newCable(t *testing.T, target string) *cable {
@@ -89,6 +91,7 @@ func (c *cable) copy(dst, src net.Conn) {
 	for {
 		n, err := src.Read(buf)
 		c.wait()
+		c.bytes.Add(int64(n))
 		if n > 0 {
 			if _, err := dst.Write(buf[:n]); err != nil {
 				return

@@ -1,9 +1,10 @@
-# Zusatzpaket für das Vorausraten
+# Zusatzpaket für Vorausraten und Kompression
 
 `rigpool.patch` ändert llama.cpp **b13368** (Commit `7b923e6`), damit alle PCs
-gleichzeitig rechnen können. Gebraucht wird es **nur auf dem Hauptrechner** und
-nur, wenn dort ein Draft-Modell eingestellt ist. Worker laufen weiter mit dem
-offiziellen llama.cpp.
+gleichzeitig rechnen können und weniger Daten zwischen ihnen fließen. Gebraucht
+wird es **nur auf dem Hauptrechner**. Worker laufen weiter mit dem offiziellen
+llama.cpp. Wie beides funktioniert: [Vorausraten](../docs/design-speculation.md),
+[Kompression](../docs/design-compression.md).
 
 ## Warum eine Änderung nötig ist
 
@@ -12,12 +13,16 @@ Token auf das Ergebnis. Über RPC kommt dazu, dass der Hauptrechner beim
 Weiterreichen der Zwischenergebnisse blockiert und Verworfenes nicht
 zurückziehen kann. Mit Einstellungen allein lässt sich das nicht lösen.
 
+Aktivierungen verschickt llama.cpp immer als float32. Eine Einstellung für ein
+kleineres Format gibt es nicht.
+
 | Datei | Änderung |
 |---|---|
 | `ggml/src/ggml-rpc/ggml-rpc.cpp` | Zwischenergebnisse gehen im Hintergrund von PC zu PC. Noch nicht abgeschickte Befehle lassen sich verwerfen. Das Protokoll bleibt gleich. |
 | `src/llama-context.*`, `src/llama-ext.h` | Mehrere Berechnungen gleichzeitig unterwegs, jede mit eigenem Platz für ihr Ergebnis. |
 | `tools/server/server-context.cpp` | Raten, einreihen, prüfen, zurückrollen und die Zahl der geratenen Token anpassen. |
-| `common/*` | Der Schalter `--spec-draft-pipeline`. Ohne ihn verhält sich llama.cpp wie das Original. |
+| `src/llama-graph.*`, `src/llama-cparams.h` | Umrechnen in float16 oder int8 an der Grenze zwischen zwei Geräten, nur mit `LLAMA_RPC_COMPRESS`. |
+| `common/*` | Der Schalter `--spec-draft-pipeline` für das Vorausraten. |
 
 ## Selbst bauen
 

@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/GotUrBack-Public/RigPool/internal/fakellama"
-	"github.com/GotUrBack-Public/RigPool/internal/llama"
 )
 
 func TestMain(m *testing.M) {
@@ -105,19 +104,22 @@ func TestDraftIsCheckedBeforeLoading(t *testing.T) {
 	big := vocabFile(t, "gross.gguf", "0", "1", "2", "3", "4", "a", "b")
 	same := vocabFile(t, "klein.gguf", "0", "1", "2", "3", "4", "a", "b")
 	other := vocabFile(t, "fremd.gguf", "0", "1", "2", "3", "4", "a", "x")
-	patched := fakellama.Install(t, fakellama.Behaviour{})
-	stock := fakellama.Install(t, fakellama.Behaviour{Unpatched: true})
 	for name, c := range map[string]struct {
-		inst  llama.Install
-		draft string
-		want  string
+		unpatched bool
+		draft     string
+		want      string
 	}{
-		"fits":              {patched, same, ""},
-		"not a model":       {patched, os.Args[0], "--draft: "},
-		"other tokenizer":   {patched, other, "fremd.gguf hat einen anderen Tokenizer"},
-		"unpatched program": {stock, same, "Zusatzpaket von RigPool"},
+		"fits":              {false, same, ""},
+		"not a model":       {false, os.Args[0], "--draft: "},
+		"other tokenizer":   {false, other, "fremd.gguf hat einen anderen Tokenizer"},
+		"unpatched program": {true, same, "Zusatzpaket von RigPool"},
 	} {
-		err := checkDraft(t.Context(), c.inst, big, c.draft)
+		inst := fakellama.Install(t, fakellama.Behaviour{Unpatched: c.unpatched})
+		patched, err := inst.Patched(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = checkDraft(patched, big, c.draft)
 		if (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: want %q, got %v", name, c.want, err)
 		}
