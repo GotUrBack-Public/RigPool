@@ -28,7 +28,15 @@ dazwischen von selbst nur noch das kleine Format.
 - **int8:** das Format `Q8_0` von llama.cpp, Blöcke aus 32 Werten mit einem
   eigenen Skalierungsfaktor.
 - Kann ein Gerät das Format nicht umrechnen, nimmt die Änderung das nächst
-  größere. RigPool zeigt an, was wirklich benutzt wird.
+  größere.
+- Zwischen zwei Geräten im selben PC wird nicht umgerechnet.
+- Unkomprimiert bleibt eine Grenze, an der es mehr Daten statt weniger gäbe:
+  wenn ein Teil der Schicht davor auf einem anderen Gerät liegt (häufig bei
+  MoE-Modellen), bei Modellen mit Deepstack-Eingabe und bei einzelnen Bauarten,
+  die nach der Übergabestelle noch weiterrechnen (Nemotron-H, HRM-Text,
+  Cohere-ASR, Metis16).
+- Gemeldet wird erst nach einem Blick in den fertigen Rechengraphen. Der Status
+  von RigPool zeigt deshalb, was wirklich benutzt wird.
 
 Eingestellt wird es je Gerät über die Umgebungsvariable `LLAMA_RPC_COMPRESS`,
 die nur RigPool setzt. Ohne sie ist der Rechengraph derselbe wie im Original.
@@ -59,6 +67,9 @@ vergleicht je Format die Wahrscheinlichkeiten der ersten Token mit denen ohne
 Kompression, außerdem die Datenmenge. Das Modell ist dabei nicht quantisiert.
 Bei quantisierten Modellen rundet die CPU ihre eigenen Zwischenergebnisse so
 grob, dass schon eine andere Stapelgröße größere Unterschiede macht.
+
+Zusätzlich einmalig gemessen: die Datenmenge mit 153 Bauarten als winzige
+Zufallsmodelle. Keine überträgt mit Kompression nennenswert mehr als ohne.
 
 Nicht getestet: echte Grafikkarten, echte WLAN-Strecken und Modelle mit sehr
 großen Aktivierungen.

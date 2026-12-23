@@ -42,24 +42,34 @@ const wireLine = "activations travel as "
 
 var wireRe = regexp.MustCompile(`(\w+) \(\S+ -> \S+\)`)
 
-// WireState reads from an output line which format is really in use. If the
-// connections differ, it is the one that saves the least.
-func WireState(line string) (wire string, ok bool) {
+// WireUse is what llama-server really does, which depends on the model and on
+// the devices.
+type WireUse struct {
+	Format string // the smallest one in use
+	Partly bool   // some connections use a larger one
+}
+
+// WireState reads this from an output line.
+func WireState(line string) (use WireUse, ok bool) {
 	_, list, found := strings.Cut(line, wireLine)
 	if !found {
-		return "", false
+		return use, false
 	}
-	wire = WireInt8
-	for _, m := range wireRe.FindAllStringSubmatch(list, -1) {
+	for i, m := range wireRe.FindAllStringSubmatch(list, -1) {
 		got := WireOff
 		for w, t := range ggmlTypes {
 			if t == m[1] {
 				got = w
 			}
 		}
-		if ok = true; WireRank(got) < WireRank(wire) {
-			wire = got
+		if i == 0 {
+			use.Format = got
+		} else if got != use.Format {
+			use.Partly = true
+			if WireRank(got) > WireRank(use.Format) {
+				use.Format = got
+			}
 		}
 	}
-	return wire, ok
+	return use, use.Format != ""
 }

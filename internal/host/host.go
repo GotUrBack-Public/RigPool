@@ -159,19 +159,19 @@ func (h *Host) defaults() {
 const unconfirmed = "llama-server meldet nicht, dass es läuft"
 
 // offer keeps the first message, await waits a moment for it.
-func offer(c chan<- string, s string) {
+func offer[T any](c chan<- T, message T) {
 	select {
-	case c <- s:
+	case c <- message:
 	default:
 	}
 }
 
-func await(c <-chan string) (string, bool) {
+func await[T any](c <-chan T) (message T, ok bool) {
 	select {
-	case s := <-c:
-		return s, true
+	case message = <-c:
+		return message, true
 	case <-time.After(2 * time.Second):
-		return "", false
+		return message, false
 	}
 }
 
@@ -279,14 +279,14 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	// What llama-server says about itself. The lines can arrive later than the
 	// answer to the health check.
 	pipeline := make(chan string, 1) // empty if it runs, else the reason
-	usedWire := make(chan string, 1) // the format that all devices support
+	wireUse := make(chan llama.WireUse, 1)
 	srv, err := proc.Start(h.Install.ServerPath, llama.ServerArgs(opts), llama.ServerEnv(opts, h.backendKey), func(line string) {
 		slog.Debug("llama-server", "ausgabe", line)
 		if reason, ok := llama.PipelineState(line); ok {
 			offer(pipeline, reason)
 		}
 		if got, ok := llama.WireState(line); ok {
-			offer(usedWire, got)
+			offer(wireUse, got)
 		}
 	})
 	if err != nil {
@@ -300,10 +300,12 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	}
 	ready := State{Phase: Ready, Message: "Bereit", Worker: name, Shares: plan.Shares, Compress: wire, CompressWhy: wireWhy}
 	if wire != llama.WireOff {
-		if got, ok := await(usedWire); !ok {
-			ready.Compress, ready.CompressWhy = llama.WireOff, unconfirmed
-		} else if got != wire {
-			ready.Compress, ready.CompressWhy = got, "ein Gerät kann "+wire+" nicht umrechnen"
+		if use, ok := await(wireUse); !ok {
+			ready.Compress, ready.CompressWhy = llama.WireOff, unconfirmed+". Vielleicht ist das Zusatzpaket zu alt"
+		} else if ready.Compress = use.Format; use.Format != wire {
+			ready.CompressWhy = wire + " geht mit diesem Modell oder Gerät nicht"
+		} else if use.Partly {
+			ready.CompressWhy += ", an manchen Stellen nicht möglich"
 		}
 	}
 	slog.Info("Kompression zwischen den PCs", "format", ready.Compress, "grund", ready.CompressWhy)

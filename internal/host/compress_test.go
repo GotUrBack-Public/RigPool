@@ -63,7 +63,7 @@ func TestCompressionIsShown(t *testing.T) {
 		"setting":           {llama.WireInt8, false, false, llama.WireInt8, "so eingestellt"},
 		"switched off":      {llama.WireOff, true, false, llama.WireOff, "so eingestellt"},
 		"add-on missing":    {llama.WireFloat16, true, false, llama.WireOff, "dafür fehlt das Zusatzpaket"},
-		"device without it": {llama.WireInt8, false, true, llama.WireFloat16, "ein Gerät kann int8 nicht umrechnen"},
+		"device without it": {llama.WireInt8, false, true, llama.WireFloat16, "int8 geht mit diesem Modell oder Gerät nicht"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

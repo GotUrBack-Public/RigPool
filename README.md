@@ -127,8 +127,13 @@ Selbst festlegen mit `--compress off`, `float16` oder `int8`, zurück zur Regel
 mit `--compress auto`. Umgerechnet wird auf der Grafikkarte, bevor die Daten in
 den RAM kopiert werden. Was gerade gilt und warum, steht in `/rigpool/status`.
 
-- float16 ändert die Antworten kaum, int8 etwas mehr. Wer das nicht möchte,
-  nimmt `--compress off`.
+- float16 ändert die berechneten Wahrscheinlichkeiten kaum, int8 etwas mehr. Bei
+  längeren Antworten kann der Text trotzdem anders weitergehen, sobald zwei
+  Token fast gleich wahrscheinlich sind. Wer das nicht möchte, nimmt
+  `--compress off`.
+- Nicht jedes Modell lässt es an jeder Stelle zu, zum Beispiel wenn ein Teil der
+  letzten Schicht des Workers woanders liegt. Dort bleibt es unkomprimiert, und
+  der Status sagt es.
 - Spürbar ist der Gewinn vor allem beim Einlesen langer Prompts. Beim Schreiben
   der Antwort zählt eher die Verzögerung des Netzes.
 - Komprimiert werden nur die Zwischenergebnisse, nicht die Bewertung aller

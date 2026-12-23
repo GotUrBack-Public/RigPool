@@ -25,13 +25,15 @@ func TestWireEnv(t *testing.T) {
 }
 
 func TestWireState(t *testing.T) {
-	for line, want := range map[string]string{
-		"0.00.000.003 W init_wire: activations travel as q8_0 (CPU -> RPC0)":                        WireInt8,
-		"0.00.000.003 W init_wire: activations travel as q8_0 (CPU -> RPC0), f16 (RPC0 -> Vulkan0)": WireFloat16,
-		"0.00.000.003 W init_wire: activations travel as f16 (CPU -> RPC0), f32 (RPC0 -> CUDA0)":    WireOff,
+	for line, want := range map[string]WireUse{
+		"0.00.000.003 W report_wire: activations travel as q8_0 (CPU -> RPC0)":                        {WireInt8, false},
+		"0.00.000.003 W report_wire: activations travel as f16 (CPU -> RPC0), f16 (RPC0 -> CUDA0)":    {WireFloat16, false},
+		"0.00.000.003 W report_wire: activations travel as q8_0 (CPU -> RPC0), f16 (RPC0 -> Vulkan0)": {WireInt8, true},
+		"0.00.000.003 W report_wire: activations travel as f32 (CPU -> RPC0), f16 (RPC0 -> CUDA0)":    {WireFloat16, true},
+		"0.00.000.003 W report_wire: activations travel as f32 (CPU -> RPC0)":                         {WireOff, false},
 	} {
 		if got, ok := WireState(line); !ok || got != want {
-			t.Errorf("%s: %s %v", line, got, ok)
+			t.Errorf("%s: %+v %v", line, got, ok)
 		}
 	}
 	for _, line := range []string{"llama_context: n_ctx = 4096", "activations travel as "} {
