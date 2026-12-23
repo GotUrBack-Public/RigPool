@@ -121,7 +121,7 @@ func (h *Host) reasonAfterCut(ctx context.Context, backend *url.URL) State {
 		case <-ctx.Done():
 			return state
 		case <-timeout:
-			return State{Phase: Failed, Message: "llama-server hat die Anfrage abgebrochen"}
+			return State{Phase: Failed, Message: "Das Programm llama-server hat die Anfrage abgebrochen"}
 		}
 	}
 }

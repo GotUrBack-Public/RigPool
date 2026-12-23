@@ -278,9 +278,16 @@ func (h *Host) plan(ctx context.Context, rpcAddr string, st ctl.Status) (llama.P
 	if err != nil {
 		return plan, setupError{err}
 	}
-	used := false
+	planned, used := 0, false
 	for _, s := range plan.Shares {
-		used = used || s.RPC && s.ModelMiB > 0
+		if s.RPC {
+			planned++
+			used = used || s.ModelMiB > 0
+		}
+	}
+	// llama-fit-params also reports success if the worker dropped out meanwhile.
+	if planned != n {
+		return plan, fmt.Errorf("Worker %s ist während der Prüfung ausgefallen", st.Hostname)
 	}
 	if !used {
 		slog.Warn("Der Worker hat zu wenig freien Speicher und bekommt keinen Teil des Modells", "worker", st.Hostname)
@@ -327,7 +334,7 @@ func sessionProblem(st ctl.Status, name, session string) error {
 	case st.Session == nil || st.Session.ID != session:
 		return fmt.Errorf("Worker %s wurde neu gestartet", name)
 	case !st.Session.Alive:
-		return fmt.Errorf("ggml-rpc-server auf Worker %s ist ausgefallen: %s", name, st.Session.Exit)
+		return fmt.Errorf("auf Worker %s ist ggml-rpc-server ausgefallen: %s", name, st.Session.Exit)
 	}
 	return nil
 }
@@ -365,11 +372,7 @@ func (h *Host) explainConnect(err error) error {
 }
 
 func exitError(p *proc.Process) error {
-	msg := "llama-server wurde " + proc.ExitText(p.Err())
-	if l := llama.LastErrors(p.LastLines()); l != "" {
-		msg += ", letzte Ausgabe: " + l
-	}
-	return errors.New(msg)
+	return fmt.Errorf("das Programm llama-server wurde %s: %s", proc.ExitText(p.Err()), llama.ErrorOrLastLine(p.LastLines()))
 }
 
 func waitHealthy(ctx context.Context, p *proc.Process, backend *url.URL) error {

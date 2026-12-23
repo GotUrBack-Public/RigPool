@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -206,7 +207,7 @@ func reason(err error, stderr string) string {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "keine Antwort innerhalb der Zeitgrenze"
 	}
-	if l := LastErrors(strings.Split(stderr, "\n")); l != "" {
+	if l := ErrorOrLastLine(strings.Split(stderr, "\n")); l != "" {
 		return l
 	}
 	return proc.ExitText(err)
@@ -217,23 +218,30 @@ var (
 	pathNoiseRe = regexp.MustCompile(`^\S+\.(cpp|c|h|cu):\d+: `)
 )
 
-// LastErrors picks the most telling lines from llama.cpp output: the first
-// error (the cause), or the last line if nothing is marked as an error.
-func LastErrors(lines []string) string {
-	last := ""
+// FirstError returns the first line llama.cpp marked as an error. Later ones
+// are usually consequences of it.
+func FirstError(lines []string) string {
 	for _, l := range lines {
 		l = strings.TrimSpace(l)
-		if m := logPrefixRe.FindStringSubmatch(l); m != nil {
-			l = strings.TrimSpace(l[len(m[0]):])
-			if m[1] == "E" {
-				return l
-			}
-		} else if pathNoiseRe.MatchString(l) { // GGML_ABORT
+		if m := logPrefixRe.FindStringSubmatch(l); m != nil && m[1] == "E" {
+			return strings.TrimSpace(l[len(m[0]):])
+		} else if m == nil && pathNoiseRe.MatchString(l) { // GGML_ABORT
 			return pathNoiseRe.ReplaceAllString(l, "")
 		}
-		if l != "" {
-			last = l
+	}
+	return ""
+}
+
+// ErrorOrLastLine also covers programs that fail without a marked error, such
+// as a missing library.
+func ErrorOrLastLine(lines []string) string {
+	if l := FirstError(lines); l != "" {
+		return l
+	}
+	for _, l := range slices.Backward(lines) {
+		if l = strings.TrimSpace(l); l != "" {
+			return logPrefixRe.ReplaceAllString(l, "")
 		}
 	}
-	return last
+	return ""
 }

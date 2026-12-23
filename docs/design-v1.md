@@ -85,7 +85,7 @@ Gemessen mit echtem llama.cpp:
 |---|---|---|
 | Worker beim Start weg | startet still ohne ihn | wartet und sagt, welcher PC fehlt |
 | Worker-Prozess stirbt | `llama-server` bricht ab | API meldet 503 mit Grund, Neustart |
-| Worker eingefroren oder Kabel gezogen | hängt endlos, `/health` bleibt `ok` | Herzschlag schlägt nach etwa 8 s an, 503 mit Grund |
+| Worker eingefroren oder Kabel gezogen | hängt endlos, `/health` bleibt `ok` | Herzschlag schlägt nach etwa 10 s an, 503 mit Grund |
 | Hauptrechner weg | Worker kann blockiert bleiben | Worker gibt den Speicher nach 15 s frei |
 
 Kommt der Worker zurück, lädt RigPool das Modell von selbst neu.

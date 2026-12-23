@@ -214,9 +214,8 @@ func server(b Behaviour) {
 }
 
 func fit(b Behaviour) {
-	if c, _, ok := dialRPC(); !ok {
-		fmt.Fprintln(os.Stderr, "0.00.000.001 E Failed to connect")
-	} else {
+	c, _, ok := dialRPC()
+	if ok {
 		defer c.Close()
 	}
 	if b.FitFails {

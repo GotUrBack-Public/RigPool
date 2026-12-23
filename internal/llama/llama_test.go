@@ -135,20 +135,27 @@ func TestEnvCannotBeOverridden(t *testing.T) {
 	}
 }
 
-func TestLastErrorsFindsTheCause(t *testing.T) {
-	lines := []string{
-		"0.00.001.000 I loading",
-		"0.00.004.559 E llama_model_load: error loading model: failed to load model from x.gguf",
-		"0.00.004.681 E llama_fit_params: failed to fit CLI arguments to free memory, exiting...",
-	}
-	if got := LastErrors(lines); !strings.HasPrefix(got, "llama_model_load: error") {
-		t.Error(got)
-	}
-	if got := LastErrors([]string{"0.1.2.3 I ok", "/src/ggml-rpc.cpp:904: Remote RPC server crashed or returned malformed response"}); got != "Remote RPC server crashed or returned malformed response" {
-		t.Error(got)
-	}
-	if got := LastErrors([]string{"foo", ""}); got != "foo" {
-		t.Error(got)
+func TestErrorLines(t *testing.T) {
+	for _, c := range []struct {
+		lines       []string
+		first, last string
+	}{
+		{[]string{
+			"0.00.001.000 I loading",
+			"0.00.004.559 E llama_model_load: error loading model: x.gguf",
+			"0.00.004.681 E llama_fit_params: failed to fit CLI arguments to free memory, exiting...",
+		}, "llama_model_load: error loading model: x.gguf", "llama_model_load: error loading model: x.gguf"},
+		{[]string{"0.1.2.3 I ok", "/src/ggml-rpc.cpp:904: Remote RPC server crashed", "Aborted"}, "Remote RPC server crashed", "Remote RPC server crashed"},
+		{[]string{"0.1.2.3 I Accepted client connection", ""}, "", "Accepted client connection"},
+		{[]string{"error while loading shared libraries: libcudart.so.13"}, "", "error while loading shared libraries: libcudart.so.13"},
+		{nil, "", ""},
+	} {
+		if got := FirstError(c.lines); got != c.first {
+			t.Errorf("FirstError(%q) = %q", c.lines, got)
+		}
+		if got := ErrorOrLastLine(c.lines); got != c.last {
+			t.Errorf("ErrorOrLastLine(%q) = %q", c.lines, got)
+		}
 	}
 }
 

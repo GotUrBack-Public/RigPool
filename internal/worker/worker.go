@@ -144,18 +144,13 @@ func (a *Agent) status() ctl.Status {
 	if s := a.session; s != nil {
 		st.Session = &ctl.Session{ID: s.id, Alive: s.proc.Alive(), Devices: s.devices}
 		if !st.Session.Alive {
-			st.Session.Exit = exitReason(s.proc)
+			st.Session.Exit = proc.ExitText(s.proc.Err())
+			if l := llama.FirstError(s.proc.LastLines()); l != "" {
+				st.Session.Exit += ": " + l
+			}
 		}
 	}
 	return st
-}
-
-func exitReason(p *proc.Process) string {
-	text := proc.ExitText(p.Err())
-	if l := llama.LastErrors(p.LastLines()); l != "" {
-		text += ", letzte Ausgabe: " + l
-	}
-	return text
 }
 
 // begin replaces the current session. A fresh process also gets rid of a
@@ -241,7 +236,7 @@ func waitListening(ctx context.Context, s *session) error {
 		}
 		select {
 		case <-s.proc.Done():
-			return fmt.Errorf("ggml-rpc-server ist beim Start ausgefallen: %s", exitReason(s.proc))
+			return fmt.Errorf("ggml-rpc-server ist beim Start ausgefallen: %s: %s", proc.ExitText(s.proc.Err()), llama.ErrorOrLastLine(s.proc.LastLines()))
 		case <-ctx.Done():
 			return fmt.Errorf("ggml-rpc-server ist nach %s nicht bereit", startTimeout)
 		case <-time.After(100 * time.Millisecond):
