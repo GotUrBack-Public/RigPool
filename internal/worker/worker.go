@@ -6,14 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"runtime"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,11 +19,8 @@ import (
 	"github.com/GotUrBack-Public/RigPool/internal/identity"
 	"github.com/GotUrBack-Public/RigPool/internal/link"
 	"github.com/GotUrBack-Public/RigPool/internal/llama"
-	"github.com/GotUrBack-Public/RigPool/internal/proc"
 	"github.com/GotUrBack-Public/RigPool/internal/sysmem"
 )
-
-const startTimeout = 60 * time.Second // GPU drivers can take a while
 
 // Agent owns the ggml-rpc-server on this PC.
 type Agent struct {
@@ -49,12 +43,10 @@ type Agent struct {
 }
 
 type session struct {
-	id      string
-	owner   string // see ctl.HeaderInstance
-	addr    string
-	proc    *proc.Process
-	devices []llama.Device
-	conns   map[net.Conn]struct{}
+	id    string
+	owner string // see ctl.HeaderInstance
+	rpc   *llama.RPCServer
+	conns map[net.Conn]struct{}
 }
 
 // Run serves the paired main PC until ctx ends. It leaves no process behind.
@@ -162,12 +154,9 @@ func (a *Agent) status() ctl.Status {
 	defer a.mu.Unlock()
 	st.Llama = a.version
 	if s := a.session; s != nil {
-		st.Session = &ctl.Session{ID: s.id, Alive: s.proc.Alive(), Devices: s.devices}
+		st.Session = &ctl.Session{ID: s.id, Alive: s.rpc.Alive(), Devices: s.rpc.Devices}
 		if !st.Session.Alive {
-			st.Session.Exit = proc.ExitText(s.proc.Err())
-			if l := llama.FirstError(s.proc.LastLines()); l != "" {
-				st.Session.Exit += ": " + l
-			}
+			st.Session.Exit = s.rpc.Problem()
 		}
 	}
 	return st
@@ -185,58 +174,13 @@ func (a *Agent) begin(ctx context.Context, instance string) error {
 	if err := a.refreshVersion(ctx); err != nil {
 		return err
 	}
-	port, err := FreePort()
+	rpc, err := a.Install.StartRPC(ctx, llama.RPCOptions{Devices: a.Devices, Threads: a.Threads, Cache: a.Cache})
 	if err != nil {
 		return err
 	}
-	args := []string{"-H", "127.0.0.1", "-p", strconv.Itoa(port)}
-	if a.Devices != "" {
-		args = append(args, "-d", a.Devices)
-	}
-	if a.Threads > 0 {
-		args = append(args, "-t", strconv.Itoa(a.Threads))
-	}
-	if a.Cache {
-		args = append(args, "-c")
-	}
-	var devMu sync.Mutex
-	var devices []llama.Device
-	listed := make(chan struct{})
-	p, err := proc.Start(a.Install.RPCPath, args, llama.Env(), func(line string) {
-		slog.Debug("ggml-rpc-server", "ausgabe", line)
-		if d, ok := llama.ParseDevice(line); ok {
-			devMu.Lock()
-			devices = append(devices, d)
-			devMu.Unlock()
-		} else if strings.HasPrefix(strings.TrimSpace(line), "transport ") {
-			select { // this line follows the device list
-			case <-listed:
-			default:
-				close(listed)
-			}
-		}
-	})
-	if err != nil {
-		return fmt.Errorf("ggml-rpc-server startet nicht: %w", err)
-	}
-	s := &session{id: rand.Text(), owner: instance, addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), proc: p, conns: map[net.Conn]struct{}{}}
-	if err := waitListening(ctx, s); err != nil {
-		p.Stop()
-		return err
-	}
-	select { // the port can be open before its output has reached us
-	case <-listed:
-	case <-time.After(2 * time.Second):
-	}
-	devMu.Lock()
-	s.devices = slices.Clone(devices)
-	devMu.Unlock()
-	if len(s.devices) == 0 {
-		p.Stop()
-		return errors.New("ggml-rpc-server nennt kein nutzbares Gerät")
-	}
-	names := make([]string, len(s.devices))
-	for i, d := range s.devices {
+	s := &session{id: rand.Text(), owner: instance, rpc: rpc, conns: map[net.Conn]struct{}{}}
+	names := make([]string, len(rpc.Devices))
+	for i, d := range rpc.Devices {
 		names[i] = d.Name + " (" + d.Description + ")"
 	}
 	slog.Info("Hauptrechner verbunden, Speicher wird bereitgestellt", "geräte", strings.Join(names, ", "))
@@ -244,27 +188,6 @@ func (a *Agent) begin(ctx context.Context, instance string) error {
 	a.session, a.lastSeen = s, time.Now()
 	a.mu.Unlock()
 	return nil
-}
-
-// waitListening probes the port. That is only safe before the first real
-// connection, because ggml-rpc-server serves a single client at a time.
-func waitListening(ctx context.Context, s *session) error {
-	ctx, cancel := context.WithTimeout(ctx, startTimeout)
-	defer cancel()
-	d := net.Dialer{Timeout: 500 * time.Millisecond}
-	for {
-		if c, err := d.DialContext(ctx, "tcp4", s.addr); err == nil {
-			c.Close()
-			return nil
-		}
-		select {
-		case <-s.proc.Done():
-			return fmt.Errorf("ggml-rpc-server ist beim Start ausgefallen: %s: %s", proc.ExitText(s.proc.Err()), llama.ErrorOrLastLine(s.proc.LastLines()))
-		case <-ctx.Done():
-			return fmt.Errorf("ggml-rpc-server ist nach %s nicht bereit", startTimeout)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
 }
 
 // end stops the current session. The caller holds startMu.
@@ -281,7 +204,7 @@ func (a *Agent) end() bool {
 	if s == nil {
 		return false
 	}
-	s.proc.Stop()
+	s.rpc.Stop()
 	return true
 }
 
@@ -319,7 +242,7 @@ func (a *Agent) serveRPC(remote net.Conn) {
 	if s == nil {
 		return
 	}
-	local, err := net.DialTimeout("tcp4", s.addr, 5*time.Second)
+	local, err := net.DialTimeout("tcp4", s.rpc.Addr, 5*time.Second)
 	if err != nil {
 		slog.Warn("ggml-rpc-server nimmt keine Verbindung an", "fehler", err)
 		return
@@ -337,14 +260,4 @@ func (a *Agent) serveRPC(remote net.Conn) {
 	delete(s.conns, remote)
 	delete(s.conns, local)
 	a.mu.Unlock()
-}
-
-// FreePort finds an unused loopback port.
-func FreePort() (int, error) {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port, nil
 }

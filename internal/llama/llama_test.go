@@ -125,7 +125,7 @@ func TestNotFitMessageNamesNumbers(t *testing.T) {
 }
 
 func TestServerArgsStayLocal(t *testing.T) {
-	args := ServerArgs("127.0.0.1:5", "/m/Modell-Q4.gguf", 9000, 1, []string{"-c", "4096"})
+	args := ServerArgs(ServerOptions{RPC: []string{"127.0.0.1:5"}, Model: "/m/Modell-Q4.gguf", Port: 9000, Parallel: 1, Plan: []string{"-c", "4096"}})
 	for _, pair := range [][2]string{{"--host", "127.0.0.1"}, {"--split-mode", "layer"}, {"--fit", "off"}, {"--cache-ram", "0"}, {"--alias", "Modell-Q4"}, {"-c", "4096"}} {
 		i := slices.Index(args, pair[0])
 		if i < 0 || args[i+1] != pair[1] {
@@ -134,6 +134,40 @@ func TestServerArgsStayLocal(t *testing.T) {
 	}
 	if args[0] != "--rpc" {
 		t.Error("--rpc must come first, later options depend on it")
+	}
+	if slices.Contains(args, "--spec-type") || slices.Contains(args, "--device") {
+		t.Errorf("speculation without a draft model: %q", args)
+	}
+}
+
+func TestServerArgsForSpeculation(t *testing.T) {
+	args := ServerArgs(ServerOptions{RPC: []string{"a:1", "b:2"}, Only: []string{"RPC0", "RPC1"}, Model: "m.gguf", Draft: "klein.gguf"})
+	for _, pair := range [][2]string{
+		{"--rpc", "a:1,b:2"}, {"--device", "RPC0,RPC1"}, {"--spec-draft-model", "klein.gguf"},
+		// Without this the draft model would be spread over all PCs.
+		{"--spec-draft-device", "none"}, {"--spec-draft-n-max", "16"}, {"--spec-type", "draft-simple"},
+	} {
+		if i := slices.Index(args, pair[0]); i < 0 || args[i+1] != pair[1] {
+			t.Errorf("%v missing in %q", pair, args)
+		}
+	}
+	if !slices.Contains(args, "--spec-draft-pipeline") {
+		t.Error("pipeline not switched on")
+	}
+}
+
+func TestPipelineState(t *testing.T) {
+	for line, want := range map[string]string{
+		"0.00.1.2 I srv pipeline_ini: pipelined speculative decoding enabled, n_runs_max = 4":                                                         "",
+		"0.00.1.2 W srv pipeline_ini: pipelined speculative decoding is not available: the model is not completely offloaded to at least two devices": "ein Teil des Modells liegt im RAM dieses PCs statt auf den Geräten des Pools",
+		"0.00.1.2 W srv pipeline_ini: pipelined speculative decoding is not available: something new":                                                 "something new",
+	} {
+		if got, ok := PipelineState(line); !ok || got != want {
+			t.Errorf("%q: %q %v", line, got, ok)
+		}
+	}
+	if _, ok := PipelineState("I srv: model loaded"); ok {
+		t.Error("unrelated line taken for a state")
 	}
 }
 

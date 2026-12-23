@@ -136,7 +136,7 @@ func TestMemoryIsReleasedWhenMainVanishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.agent.mu.Lock()
-	p := r.agent.session.proc
+	p := r.agent.session.rpc
 	r.agent.mu.Unlock()
 	select {
 	case <-p.Done():
@@ -151,7 +151,7 @@ func TestCrashIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.agent.mu.Lock()
-	r.agent.session.proc.Stop()
+	r.agent.session.rpc.Stop()
 	r.agent.mu.Unlock()
 	st, err := r.client.Status(t.Context())
 	if err != nil || st.Session == nil || st.Session.Alive || st.Session.Exit == "" {

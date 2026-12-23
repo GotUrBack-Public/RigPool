@@ -1,8 +1,8 @@
-// Package llama drives the unmodified llama.cpp programs and understands their
-// output. Everything here was checked against llama.cpp v1.2.0 (build b13368).
+// Package llama drives the llama.cpp programs and understands their output. Everything here was checked against llama.cpp v1.2.0 (build b13368).
 package llama
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -153,11 +153,11 @@ func ParseDevice(line string) (Device, bool) {
 	return Device{Name: m[1], Description: m[2], TotalMiB: total, FreeMiB: free}, err1 == nil && err2 == nil
 }
 
-// Devices lists the devices llama-server would use with this worker.
-func (in Install) Devices(ctx context.Context, rpcAddr string) ([]Device, error) {
+// Devices lists the devices llama-server would use with these rpc-servers.
+func (in Install) Devices(ctx context.Context, rpc ...string) ([]Device, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	out, errOut, err := proc.Run(ctx, in.ServerPath, []string{"--rpc", rpcAddr, "--list-devices"}, Env())
+	out, errOut, err := proc.Run(ctx, in.ServerPath, append(deviceArgs(rpc, nil), "--list-devices"), Env())
 	if err != nil {
 		return nil, fmt.Errorf("Geräteliste von llama.cpp: %s", reason(err, errOut))
 	}
@@ -189,18 +189,90 @@ func CheckModel(path string) error {
 
 var shardRe = regexp.MustCompile(`-(\d{5})-of-(\d{5})\.gguf$`)
 
-// ServerArgs is the llama-server command line for a checked plan.
-func ServerArgs(rpcAddr, model string, port int, parallel int, plan []string) []string {
-	args := []string{"--rpc", rpcAddr, "-m", model}
-	args = append(args, plan...)
-	return append(args,
-		"-np", strconv.Itoa(parallel),
+// ServerOptions describe one llama-server for a checked plan.
+type ServerOptions struct {
+	RPC      []string
+	Only     []string // see FitRequest
+	Model    string
+	Port     int
+	Parallel int
+	Plan     []string
+
+	Draft        string // small model for speculation, empty for none
+	DraftDevice  string // empty for the CPU
+	DraftThreads int
+	DraftMax     int // upper limit of the draft length, 0 for the default
+}
+
+// ServerArgs is the llama-server command line.
+func ServerArgs(o ServerOptions) []string {
+	args := append(deviceArgs(o.RPC, o.Only), "-m", o.Model)
+	args = append(args, o.Plan...)
+	args = append(args,
+		"-np", strconv.Itoa(o.Parallel),
 		"--fit", "off", // the plan is already checked, llama.cpp must not change it
 		"--split-mode", "layer",
 		"--cache-ram", "0", // old conversations would fill up to 8 GiB that nobody planned for
-		"--host", "127.0.0.1", "--port", strconv.Itoa(port),
-		"--alias", strings.TrimSuffix(filepath.Base(model), ".gguf"),
+		"--host", "127.0.0.1", "--port", strconv.Itoa(o.Port),
+		"--alias", strings.TrimSuffix(filepath.Base(o.Model), ".gguf"),
 		"--no-ui")
+	if o.Draft != "" {
+		args = append(args, pipelineFlag,
+			"--spec-type", "draft-simple",
+			"--spec-draft-model", o.Draft,
+			"--spec-draft-device", deviceOrNone(o.DraftDevice), "--spec-draft-ngl", "all",
+			"--spec-draft-threads", strconv.Itoa(max(1, o.DraftThreads)),
+			"--spec-draft-n-max", strconv.Itoa(cmp.Or(o.DraftMax, 16)))
+	}
+	return args
+}
+
+func deviceArgs(rpc, only []string) []string {
+	args := []string{"--rpc", strings.Join(rpc, ",")}
+	if len(only) > 0 {
+		args = append(args, "--device", strings.Join(only, ","))
+	}
+	return args
+}
+
+func deviceOrNone(name string) string { return cmp.Or(name, "none") }
+
+// pipelineFlag comes from RigPool's patch, see the directory llama.cpp.
+const pipelineFlag = "--spec-draft-pipeline"
+
+// CanPipeline reports whether llama-server has RigPool's patch.
+func (in Install) CanPipeline(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, errOut, err := proc.Run(ctx, in.ServerPath, []string{"--help"}, Env())
+	if err != nil {
+		return false, fmt.Errorf("%s startet nicht: %s", in.ServerPath, reason(err, errOut))
+	}
+	return strings.Contains(out+errOut, pipelineFlag), nil
+}
+
+// PipelineState reads from an output line whether speculation is running.
+// The reason is empty if it is, and says in German why not otherwise.
+func PipelineState(line string) (reason string, ok bool) {
+	_, state, ok := strings.Cut(line, "pipelined speculative decoding ")
+	if !ok {
+		return "", false
+	}
+	if strings.HasPrefix(state, "enabled") {
+		return "", true
+	}
+	_, reason, ok = strings.Cut(state, "is not available: ")
+	if german := pipelineReasons[reason]; german != "" {
+		reason = german
+	}
+	return reason, ok
+}
+
+var pipelineReasons = map[string]string{
+	"the model is not completely offloaded to at least two devices": "ein Teil des Modells liegt im RAM dieses PCs statt auf den Geräten des Pools",
+	"the memory of the model cannot be rolled back":                 "dieses Modell oder das Draft-Modell kann falsch geratene Token nicht zurücknehmen",
+	"it needs a draft model and --spec-type draft-simple":           "das Draft-Modell lässt sich nicht laden oder passt nicht zum großen Modell",
+	"the RPC backend cannot cancel batches":                         "das Zusatzpaket von RigPool ist nicht vollständig entpackt",
 }
 
 // reason condenses a failed program run into one readable line.

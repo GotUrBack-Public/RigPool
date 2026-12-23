@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -120,6 +121,114 @@ func realPool(t *testing.T) *pool {
 	p.host.Model, p.host.Ctx = model, 2048
 	p.host.BeatEvery, p.host.BeatTimeout = 0, 0 // the shipped timing
 	return p
+}
+
+// TestRealSpeculation compares the answers with and without guessing ahead. It
+// needs llama.cpp with RigPool's patch and a second, smaller model:
+//
+//	RIGPOOL_E2E_PATCHED_DIR=… RIGPOOL_E2E_TARGET=….gguf RIGPOOL_E2E_DRAFT=….gguf go test ./internal/host -run RealSpeculation
+func TestRealSpeculation(t *testing.T) {
+	dir, model, draft := os.Getenv("RIGPOOL_E2E_PATCHED_DIR"), os.Getenv("RIGPOOL_E2E_TARGET"), os.Getenv("RIGPOOL_E2E_DRAFT")
+	if dir == "" || model == "" || draft == "" {
+		t.Skip("RIGPOOL_E2E_PATCHED_DIR, RIGPOOL_E2E_TARGET and RIGPOOL_E2E_DRAFT are not set")
+	}
+	inst, err := llama.Find(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := llama.SameTokenizer(model, draft); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := inst.CanPipeline(t.Context()); err != nil || !ok {
+		t.Fatalf("not the patched llama.cpp: %v", err)
+	}
+	start := func(t *testing.T, draft string) *pool {
+		p := setup(t, fakellama.Behaviour{}, fakellama.Behaviour{})
+		p.host.Install, p.workerInst = inst, inst
+		p.host.Model, p.host.Ctx = model, 1024
+		// Guesses of one token keep every batch at the same size. Longer ones
+		// may round differently in the last digits, which is not an error.
+		p.host.Draft, p.host.DraftMax = draft, 1
+		p.host.BeatEvery, p.host.BeatTimeout = 0, 0
+		p.startWorker(t)
+		p.startHost(t)
+		if s := p.waitReady(t); s.DraftOff != "" {
+			t.Fatalf("speculation does not run: %s", s.DraftOff)
+		}
+		return p
+	}
+	type result struct {
+		Content string `json:"content"`
+		Timings struct {
+			Drafted  int `json:"draft_n"`
+			Accepted int `json:"draft_n_accepted"`
+		} `json:"timings"`
+	}
+	ask := func(t *testing.T, p *pool, question string, temperature float64) (r result) {
+		body, _ := json.Marshal(map[string]any{
+			"messages":   []map[string]string{{"role": "user", "content": question}},
+			"max_tokens": 48, "temperature": temperature, "seed": 7,
+		})
+		c := &http.Client{Timeout: 2 * time.Minute}
+		resp, err := c.Post(p.url+"/v1/chat/completions", "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var raw struct {
+			Choices []struct{ Message struct{ Content string } }
+			result
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil || len(raw.Choices) != 1 || raw.Choices[0].Message.Content == "" {
+			t.Fatalf("no answer: %+v %v", raw, err)
+		}
+		r = raw.result
+		r.Content = raw.Choices[0].Message.Content
+		return r
+	}
+	questions := []string{"Count from one to thirty.", "Tell me a story about a lighthouse.", "Write a Python function that reverses a list."}
+
+	var want []string
+	t.Run("without", func(t *testing.T) {
+		p := start(t, "")
+		for _, q := range questions {
+			for _, temperature := range []float64{0, 0.8} {
+				r := ask(t, p, q, temperature)
+				if r.Timings.Drafted != 0 {
+					t.Fatal("guesses although it is switched off")
+				}
+				want = append(want, r.Content)
+			}
+		}
+	})
+	t.Run("with", func(t *testing.T) {
+		p := start(t, draft)
+		var got []string
+		drafted, accepted := 0, 0
+		for _, q := range questions {
+			for _, temperature := range []float64{0, 0.8} {
+				r := ask(t, p, q, temperature)
+				got = append(got, r.Content)
+				drafted += r.Timings.Drafted
+				accepted += r.Timings.Accepted
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("different answers\nwith:    %q\nwithout: %q", got, want)
+		}
+		if accepted == 0 || accepted == drafted {
+			t.Errorf("right and wrong guesses are both needed for this test: %d of %d", accepted, drafted)
+		}
+		t.Logf("%d of %d guesses used", accepted, drafted)
+
+		p.cable.set(p.cable.target, true)
+		p.waitFor(t, Failed, "erreichbar")
+		p.cable.set(p.cable.target, false)
+		p.waitReady(t)
+		if r := ask(t, p, questions[0], 0); r.Content != want[0] {
+			t.Errorf("different answer after recovery: %q", r.Content)
+		}
+	})
 }
 
 func (p *pool) waitReady(t *testing.T) State {

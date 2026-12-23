@@ -377,3 +377,62 @@ func TestLlamaServerWantsTheKey(t *testing.T) {
 		t.Fatalf("llama-server answers other programs with %d", resp.StatusCode)
 	}
 }
+
+// guessing is a pool with a draft model, so this PC is a second stage.
+func guessing(t *testing.T, mainB fakellama.Behaviour) *pool {
+	t.Helper()
+	p := setup(t, mainB, fakellama.Behaviour{})
+	p.host.Draft = filepath.Join(t.TempDir(), "Klein-Q4.gguf")
+	if err := os.WriteFile(p.host.Draft, []byte("GGUF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.startWorker(t)
+	p.startHost(t)
+	return p
+}
+
+func TestGuessingAhead(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 100, NeedHost: 1, NeedDraft: 7})
+	s := p.waitFor(t, Ready, "")
+	if s.Draft != "Klein-Q4" || s.DraftOff != "" {
+		t.Fatalf("speculation not reported as running: %+v", s)
+	}
+	if len(s.Shares) != 4 || !strings.HasPrefix(s.Shares[1].Name, "dieser PC (") || s.Shares[3].NeedMiB != 7 {
+		t.Fatalf("this PC must be the last stage and the draft model must be listed: %+v", s.Shares)
+	}
+	if b, _ := io.ReadAll(p.chat(t, 3).Body); strings.Count(string(b), `"content":"a"`) != 3 {
+		t.Fatalf("%s", b)
+	}
+}
+
+func TestReasonForNotGuessingIsShown(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 100, DraftOff: "the memory of the model cannot be rolled back"})
+	if s := p.waitFor(t, Ready, ""); !strings.Contains(s.DraftOff, "nicht zurücknehmen") {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestDraftModelCountsAsMemory(t *testing.T) {
+	t.Parallel()
+	guessing(t, fakellama.Behaviour{NeedRPC: 1, NeedDraft: 1 << 30}).fails(t, "dieser PC")
+}
+
+func TestWorkerLostWhileGuessing(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 100})
+	p.waitFor(t, Ready, "")
+	p.stopWorker()
+	p.waitFor(t, Failed, "erreichbar")
+	p.startWorker(t)
+	p.waitFor(t, Ready, "")
+}
+
+func TestDraftAndStageShareTheProcessor(t *testing.T) {
+	for processors, want := range map[int][2]int{1: {1, 1}, 4: {1, 1}, 8: {3, 1}, 16: {6, 2}, 32: {12, 4}} {
+		if stage, draft := shareThreads(processors); stage != want[0] || draft != want[1] {
+			t.Errorf("%d processors: %d and %d threads, want %v", processors, stage, draft, want)
+		}
+	}
+}
