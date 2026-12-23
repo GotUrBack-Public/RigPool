@@ -86,8 +86,10 @@ func TestRealLlamaSplit(t *testing.T) {
 	if len(s.Shares) != 2 || s.Shares[0].ModelMiB == 0 || s.Shares[1].ModelMiB < 20 {
 		t.Fatalf("the model is not split: %+v", s.Shares)
 	}
-	if s.Shares[0].NeedMiB > 160 {
-		t.Errorf("the worker gets more than it has: %+v", s.Shares[0])
+	// Windows measures its free RAM anew for every step, so the 1024 MiB that
+	// llama.cpp keeps free can shrink a little.
+	if w := s.Shares[0]; w.NeedMiB+900 > w.FreeMiB {
+		t.Errorf("the worker keeps no reserve: %+v", w)
 	}
 	if b, _ := io.ReadAll(p.chat(t, 5).Body); !strings.Contains(string(b), "[DONE]") {
 		t.Fatalf("%s", b)
