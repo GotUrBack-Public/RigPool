@@ -1,0 +1,1107 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 84c4138..0aebed1 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4248,6 +4248,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.n_max = value;
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
++    add_opt(common_arg(
++        {"--spec-draft-pipeline"},
++        "keep all devices of a model that is split by layers busy: drafted tokens are submitted without waiting for the batches before them, "
++        "--spec-draft-n-max limits the adaptive draft length (default: disabled)",
++        [](common_params & params) {
++            params.speculative.draft.pipeline = true;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_PIPELINE"));
+     add_opt(common_arg(
+         {"--spec-draft-n-min"}, "N",
+         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
+diff --git a/common/common.h b/common/common.h
+index 84b507d..fd67870 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+ 
++    bool pipeline = false; // submit drafted tokens without waiting for the batches before them
++
+     common_params_model mparams;
+ 
+     llama_context * ctx_tgt = nullptr;
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 3b110be..9fdf5b2 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -12,7 +12,7 @@
+ #include <string>
+ #include <thread>
+ #include <vector>
+-#include <queue>
++#include <deque>
+ #include <type_traits>
+ #include <condition_variable>
+ #include <future>
+@@ -620,7 +620,7 @@ public:
+         if (interrupted) {
+             return false;
+         }
+-        queue.push(value);
++        queue.push_back(value);
+         cvar.notify_all();
+         return true;
+     }
+@@ -632,7 +632,7 @@ public:
+             return false;
+         }
+         *out = queue.front();
+-        queue.pop();
++        queue.pop_front();
+         return true;
+     }
+ 
+@@ -642,10 +642,16 @@ public:
+             return false;
+         }
+         *out = queue.front();
+-        queue.pop();
++        queue.pop_front();
+         return true;
+     }
+ 
++    template <typename F>
++    void remove_if(F && pred) {
++        std::unique_lock<std::mutex> lock(mutex);
++        queue.erase(std::remove_if(queue.begin(), queue.end(), pred), queue.end());
++    }
++
+     void interrupt() {
+         std::unique_lock<std::mutex> lock(mutex);
+         interrupted = true;
+@@ -655,11 +661,23 @@ public:
+ 
+ private:
+     bool interrupted = false;
+-    std::queue<T> queue;
++    std::deque<T> queue;
+     std::mutex mutex;
+     std::condition_variable cvar;
+ };
+ 
++// commands queued while this is set are dropped by ggml_backend_rpc_cancel() if they were not sent yet
++static thread_local bool rpc_cancellable = false;
++
++// tensor data on its way from one server to another
++struct rpc_transfer {
++    std::vector<uint8_t> data;
++    std::promise<bool>   promise;
++    std::future<bool>    ready = promise.get_future(); // false if the data will never arrive
++
++    explicit rpc_transfer(size_t size) : data(size) {}
++};
++
+ class rpc_dispatcher {
+ public:
+     rpc_dispatcher() {
+@@ -698,6 +716,10 @@ public:
+         }
+     }
+ 
++    // moves tensor data to another server without blocking the caller
++    void copy_async(rpc_dispatcher & dst, const rpc_msg_get_tensor_req & get, const rpc_msg_set_tensor_req & set);
++    void cancel();
++
+     ggml_backend_event_t event_new(ggml_backend_dev_t dev);
+     void event_free(ggml_backend_event_t event);
+     void event_synchronize(ggml_backend_event_t event);
+@@ -725,6 +747,15 @@ private:
+         const void                  * payload      = nullptr;
+         size_t                        payload_size = 0;
+         std::promise<void>            completion;
++        bool                          cancellable  = rpc_cancellable;
++        std::shared_ptr<rpc_transfer> transfer_out; // filled by this command
++        std::shared_ptr<rpc_transfer> transfer_in;  // needed by this command
++
++        ~rpc_msg() {
++            if (transfer_out) {
++                transfer_out->promise.set_value(false); // dropped before it was sent
++            }
++        }
+     };
+     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
+     using rpc_msg_queue = message_queue<rpc_msg_ptr>;
+@@ -776,6 +807,38 @@ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> in
+     GGML_ASSERT(queue.push(msg));
+ }
+ 
++void rpc_dispatcher::copy_async(rpc_dispatcher & dst, const rpc_msg_get_tensor_req & get, const rpc_msg_set_tensor_req & set) {
++    auto transfer = std::make_shared<rpc_transfer>(get.size);
++
++    auto out = std::make_shared<rpc_msg>();
++    out->cmd          = RPC_CMD_GET_TENSOR;
++    out->input        = std::make_shared<rpc_msg_get_tensor_req>(get);
++    out->input_size   = sizeof(get);
++    out->output       = transfer->data.data();
++    out->output_size  = transfer->data.size();
++    out->transfer_out = transfer;
++
++    auto in = std::make_shared<rpc_msg>();
++    in->cmd          = RPC_CMD_SET_TENSOR;
++    in->input        = std::make_shared<rpc_msg_set_tensor_req>(set);
++    in->input_size   = sizeof(set);
++    in->output       = nullptr;
++    in->output_size  = 0;
++    in->payload      = transfer->data.data();
++    in->payload_size = transfer->data.size();
++    in->transfer_in  = transfer;
++
++    GGML_ASSERT(queue.push(out));
++    GGML_ASSERT(dst.queue.push(in));
++}
++
++// events stay in the queue, so nobody waits for a dropped command
++void rpc_dispatcher::cancel() {
++    queue.remove_if([](const rpc_msg_ptr & msg) {
++        return msg->cmd != RPC_CMD_NONE && msg->cancellable;
++    });
++}
++
+ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
+     rpc_event * ev = new rpc_event;
+     ev->msg = std::make_shared<rpc_msg>();
+@@ -865,7 +928,9 @@ void rpc_dispatcher::work() {
+         } else if (!queue.pop(&msg_ptr)) {
+             break;
+         }
+-        if (msg_ptr->cmd != RPC_CMD_NONE) {
++        if (msg_ptr->transfer_in && !msg_ptr->transfer_in->ready.get()) {
++            LOG_DBG2("[%s] %s dropped\n", __func__, rpc_cmd_name(msg_ptr->cmd));
++        } else if (msg_ptr->cmd != RPC_CMD_NONE) {
+             LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
+                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+             const bool trace = rpc_log_debug_level() >= 3;
+@@ -884,6 +949,10 @@ void rpc_dispatcher::work() {
+         } else {
+             LOG_DBG3("[%s] sync barrier\n", __func__);
+         }
++        if (msg_ptr->transfer_out) {
++            msg_ptr->transfer_out->promise.set_value(true);
++            msg_ptr->transfer_out = nullptr;
++        }
+         msg_ptr->completion.set_value();
+         last_cmd = std::chrono::steady_clock::now();
+     }
+@@ -898,10 +967,34 @@ rpc_dispatcher::~rpc_dispatcher() {
+     }
+ }
+ 
++struct rpc_dispatcher_registry {
++    std::mutex mutex;
++    std::unordered_map<std::string, std::weak_ptr<rpc_dispatcher>> dispatchers;
++};
++
++static rpc_dispatcher_registry & get_dispatcher_registry() {
++    static rpc_dispatcher_registry registry;
++    return registry;
++}
++
++static void ggml_backend_rpc_set_cancellable(bool cancellable) {
++    rpc_cancellable = cancellable;
++}
++
++static void ggml_backend_rpc_cancel() {
++    auto & registry = get_dispatcher_registry();
++    std::lock_guard<std::mutex> lock(registry.mutex);
++    for (auto & it : registry.dispatchers) {
++        if (auto dispatcher = it.second.lock()) {
++            dispatcher->cancel();
++        }
++    }
++}
++
+ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoint) {
+-    static std::mutex mutex;
+-    std::lock_guard<std::mutex> lock(mutex);
+-    static std::unordered_map<std::string, std::weak_ptr<rpc_dispatcher>> dispatchers;
++    auto & registry = get_dispatcher_registry();
++    std::lock_guard<std::mutex> lock(registry.mutex);
++    auto & dispatchers = registry.dispatchers;
+ 
+     auto it = dispatchers.find(endpoint);
+     if (it != dispatchers.end()) {
+@@ -1048,6 +1141,9 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
+     return response.result != 0;
+ }
+ 
++// data up to this size is copied into the request, so that the caller does not wait for the commands queued before it
++static constexpr size_t RPC_SET_TENSOR_COPY_MAX = 4*1024*1024;
++
+ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     const rpc_tensor wire = serialize_tensor(tensor);
+@@ -1058,6 +1154,13 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
+         return;
+     }
+     // | rpc_msg_set_tensor_req | data (size bytes) |
++    if (size <= RPC_SET_TENSOR_COPY_MAX) {
++        rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
++        writer.write(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
++        writer.write_bytes(data, size);
++        ctx->dispatcher->send_async(RPC_CMD_SET_TENSOR, writer.data(), writer.size());
++        return;
++    }
+     auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
+     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
+ }
+@@ -1337,7 +1440,7 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
+ }
+ 
+ // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
+-static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher) {
++static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, uint64_t uid, const rpc_dispatcher * dispatcher) {
+     const uint32_t n_nodes = cgraph->n_nodes;
+     std::vector<rpc_tensor> tensors;
+     std::unordered_set<ggml_tensor*> visited;
+@@ -1346,7 +1449,7 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
+     }
+     const uint32_t n_tensors = tensors.size();
+     rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
+-    writer.write(rpc_msg_graph_compute_req{ device, cgraph->uid, n_nodes });
++    writer.write(rpc_msg_graph_compute_req{ device, uid, n_nodes });
+     for (uint32_t i = 0; i < n_nodes; i++) {
+         writer.write(reinterpret_cast<uint64_t>(cgraph->nodes[i]));
+     }
+@@ -1359,20 +1462,22 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph)
+     std::lock_guard<std::mutex> lock(graph_mutex);
+     GGML_ASSERT(cgraph->n_nodes > 0);
+     auto & device_graph_uids = graph_uids[device];
+-    bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
+-    LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
++    // a graph that can be cancelled is not cached, dropping it would leave client and server with different caches
++    const uint64_t uid = rpc_cancellable ? 0 : cgraph->uid;
++    bool reuse = uid != 0 && device_graph_uids.count(uid) > 0;
++    LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, uid, cgraph->n_nodes, reuse ? "yes" : "no");
+     if (reuse) {
+-        call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
++        call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, uid });
+     } else {
+-        if (cgraph->uid != 0) {
++        if (uid != 0) {
+             if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
+                 LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+                         __func__, device, device_graph_uids.size());
+                 device_graph_uids.clear();
+             }
+-            device_graph_uids.insert(cgraph->uid);
++            device_graph_uids.insert(uid);
+         }
+-        rpc_writer writer = serialize_graph(device, cgraph, this);
++        rpc_writer writer = serialize_graph(device, cgraph, uid, this);
+         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
+         send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
+     }
+@@ -1414,6 +1519,22 @@ static void ggml_backend_rpc_get_tensor_2d_async(ggml_backend_t backend, const g
+     GGML_UNUSED(backend);
+ }
+ 
++static bool ggml_backend_rpc_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
++    if (!ggml_backend_buffer_is_rpc(src->buffer) || !ggml_backend_buffer_is_rpc(dst->buffer)) {
++        return false;
++    }
++    auto & from = ((ggml_backend_rpc_buffer_context *)src->buffer->context)->dispatcher;
++    auto & to   = ((ggml_backend_rpc_buffer_context *)dst->buffer->context)->dispatcher;
++    if (from == to) {
++        return false;
++    }
++    from->copy_async(*to, { serialize_tensor(src), 0, ggml_nbytes(src) }, { serialize_tensor(dst), 0, 0 });
++    return true;
++
++    GGML_UNUSED(backend_src);
++    GGML_UNUSED(backend_dst);
++}
++
+ static ggml_backend_i ggml_backend_rpc_interface = {
+     /* .get_name                = */ ggml_backend_rpc_name,
+     /* .free                    = */ ggml_backend_rpc_free,
+@@ -1421,7 +1542,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
+     /* .get_tensor_async        = */ ggml_backend_rpc_get_tensor_async,
+     /* .set_tensor_2d_async     = */ ggml_backend_rpc_set_tensor_2d_async,
+     /* .get_tensor_2d_async     = */ ggml_backend_rpc_get_tensor_2d_async,
+-    /* .cpy_tensor_async        = */ NULL,
++    /* .cpy_tensor_async        = */ ggml_backend_rpc_cpy_tensor_async,
+     /* .synchronize             = */ ggml_backend_rpc_synchronize,
+     /* .graph_plan_create       = */ NULL,
+     /* .graph_plan_free         = */ NULL,
+@@ -3034,7 +3155,7 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
+         return;
+     }
+ 
+-    rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get());
++    rpc_writer writer = serialize_graph(ctx->device, graph, graph->uid, dispatcher.get());
+     std::vector<uint8_t> response(graph->n_nodes);
+     dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
+ 
+@@ -3292,6 +3413,12 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
+     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
+         return (void *)ggml_backend_rpc_start_server;
+     }
++    if (std::strcmp(name, "ggml_backend_rpc_set_cancellable") == 0) {
++        return (void *)ggml_backend_rpc_set_cancellable;
++    }
++    if (std::strcmp(name, "ggml_backend_rpc_cancel") == 0) {
++        return (void *)ggml_backend_rpc_cancel;
++    }
+     if (std::strcmp(name, "ggml_backend_dev_graph_preprocess") == 0) {
+         return (void *)ggml_backend_rpc_device_graph_preprocess;
+     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c556c7f..74e01cf 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1166,6 +1166,44 @@ void llama_context::synchronize() {
+     t_compute_start_us = 0;
+ }
+ 
++void llama_context::synchronize_outputs() {
++    if (output_slot_cur >= 0) {
++        if (auto & ev = output_slots[output_slot_cur + 1].ev_written) {
++            ggml_backend_event_synchronize(ev.get());
++            return;
++        }
++    }
++    synchronize();
++}
++
++void llama_context::set_output_slot(int32_t slot) {
++    GGML_ASSERT(slot >= -1);
++    if (slot == output_slot_cur) {
++        return;
++    }
++    if (output_slots.size() < (size_t) slot + 2) {
++        output_slots.resize(slot + 2);
++    }
++
++    const auto swap_outputs = [this](output_slot & other) {
++        std::swap(logits,       other.logits);
++        std::swap(n_outputs,    other.n_outputs);
++        std::swap(output_ids,   other.output_ids);
++        std::swap(output_swaps, other.output_swaps);
++        std::swap(buf_output,   other.buf_output);
++    };
++    swap_outputs(output_slots[output_slot_cur + 1]);
++    swap_outputs(output_slots[slot + 1]);
++    output_slot_cur = slot;
++}
++
++int32_t llama_context::n_pipeline() const {
++    if (!cparams.pipeline_parallel || !sched) {
++        return 1;
++    }
++    return std::min((int32_t) model.n_devices(), ggml_backend_sched_get_n_copies(sched.get()));
++}
++
+ const llama_model & llama_context::get_model() const {
+     return model;
+ }
+@@ -2038,7 +2076,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
+     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
++    // a reused graph would wait for its previous run on every device, which stalls the pipeline
++    if (!graph_reuse_disable && output_slot_cur < 0 && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+@@ -2442,6 +2481,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
+ 
++    if (output_slot_cur >= 0 && (output_all || has_samplers || n_tokens_all > cparams.n_ubatch)) {
++        LLAMA_LOG_ERROR("%s: an output slot holds only the logits of a single ubatch\n", __func__);
++        return -1;
++    }
++
+     if (output_all) {
+         // require that all tokens are output
+         if (n_outputs_all != n_tokens_all) {
+@@ -2673,6 +2717,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
++
++                if (output_slot_cur >= 0) {
++                    auto & slot = output_slots[output_slot_cur + 1];
++                    auto * dev  = ggml_backend_get_device(backend_res);
++                    if (slot.ev_dev != dev) {
++                        slot.ev_written.reset(ggml_backend_event_new(dev));
++                        slot.ev_dev = dev;
++                    }
++                    if (slot.ev_written) {
++                        ggml_backend_event_record(slot.ev_written.get(), backend_res);
++                    }
++                }
+             }
+         }
+ 
+@@ -2871,7 +2927,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     const auto & hparams = model.hparams;
+     const auto & vocab   = model.vocab;
+ 
+-    const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
++    // the buffer of an output slot gets its final size at once, resizing it stops the pipeline
++    const int64_t n_outputs_max = std::max<int64_t>(output_slot_cur >= 0 ? cparams.n_outputs_max : n_outputs, n_seq_max());
+ 
+     const auto n_batch    = cparams.n_batch;
+     const auto n_vocab    = vocab.n_tokens();
+@@ -4948,17 +5005,25 @@ bool llama_get_causal_attn(const llama_context * ctx) {
+ }
+ 
+ void llama_synchronize(llama_context * ctx) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
++}
++
++void llama_set_output_slot(llama_context * ctx, int32_t slot) {
++    ctx->set_output_slot(slot);
++}
++
++int32_t llama_n_pipeline(const llama_context * ctx) {
++    return ctx->n_pipeline();
+ }
+ 
+ float * llama_get_logits(llama_context * ctx) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     return ctx->get_logits();
+ }
+ 
+ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     float * res = nullptr;
+ 
+@@ -5066,43 +5131,43 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
+ }
+ 
+ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     return ctx->get_sampled_token_ith(i);
+ }
+ 
+ float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     return ctx->get_sampled_probs_ith(i);
+ }
+ 
+ float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     return ctx->get_sampled_logits_ith(i);
+ }
+ 
+ llama_token * llama_get_sampled_candidates_ith(llama_context * ctx, int32_t i) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     return const_cast<llama_token *>(ctx->get_sampled_candidates_ith(i));
+ }
+ 
+ uint32_t llama_get_sampled_candidates_count_ith(llama_context * ctx, int32_t i) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     return static_cast<uint32_t>(ctx->get_sampled_candidates_count(i));
+ }
+ 
+ uint32_t llama_get_sampled_logits_count_ith(llama_context * ctx, int32_t i) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     return static_cast<uint32_t>(ctx->get_sampled_logits_count(i));
+ }
+ 
+ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
+-    ctx->synchronize();
++    ctx->synchronize_outputs();
+ 
+     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 2fe0db3..234903c 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -59,6 +59,10 @@ struct llama_context {
+     void sched_reserve();
+ 
+     void synchronize();
++    void synchronize_outputs(); // waits for the current output slot only
++
++    void set_output_slot(int32_t slot);
++    int32_t n_pipeline() const;
+ 
+     const llama_model   & get_model()   const;
+     const llama_cparams & get_cparams() const;
+@@ -418,6 +422,21 @@ private:
+ 
+     std::vector<swap_info> output_swaps;
+ 
++    // the outputs of the batches that run at the same time, see llama_set_output_slot()
++    // the outputs of the current slot are in the members above and in buf_output, the entry holds only its event
++    struct output_slot {
++        buffer_view<float>      logits    = {nullptr, 0};
++        uint32_t                n_outputs = 0;
++        std::vector<int32_t>    output_ids;
++        std::vector<swap_info>  output_swaps;
++        ggml_backend_buffer_ptr buf_output;
++        ggml_backend_event_ptr  ev_written;
++        ggml_backend_dev_t      ev_dev    = nullptr;
++    };
++
++    std::vector<output_slot> output_slots; // [slot + 1], entry 0 is the normal operation
++    int32_t output_slot_cur = -1;
++
+     ggml_backend_sched_ptr sched;
+ 
+     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 2655dd4..deb6fe0 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -109,6 +109,15 @@ struct llama_device_memory_data {
+ // TODO: convert to C-style data structure
+ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
+ 
++// pipelined decoding: several batches run at the same time, one per stage of the layer pipeline.
++// while a slot >= 0 is set, llama_decode() writes the logits to this slot and does not touch the other slots,
++// and llama_synchronize() and the logits getters wait for the last batch of this slot only.
++// a batch must fit in one ubatch. slot -1 is the normal operation.
++LLAMA_API void llama_set_output_slot(struct llama_context * ctx, int32_t slot);
++
++// number of stages that can work on different batches at the same time, 1 if the context does not run as a pipeline
++LLAMA_API int32_t llama_n_pipeline(const struct llama_context * ctx);
++
+ LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
+ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5fddbbf..7ed5161 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1047,6 +1047,78 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
+ // server_context_impl (private implementation)
+ //
+ 
++// pipelined speculative decoding (--spec-draft-pipeline)
++//
++// a model that is split by layers uses one device at a time, the others wait. here the batches after the current one are
++// submitted on top of drafted tokens without waiting for its result, so every device has something to do.
++// the target model samples every token itself. a wrong draft is dropped together with everything behind it: batches that
++// are still queued are cancelled, the KV cells are removed. used while a single slot is generating.
++struct server_pipeline {
++    struct run {
++        llama_tokens tokens;
++        int32_t      out_slot; // see llama_set_output_slot()
++    };
++
++    static constexpr int32_t N_DRAFT_START  = 4;
++    static constexpr int32_t N_TESTED_CHECK = 8;  // adapt the draft length after this many tested tokens
++    static constexpr int32_t N_PAUSE        = 64; // generate this many tokens without a draft if the drafts are useless
++
++    int32_t n_runs_max = 0; // 0 if the pipeline cannot be used
++
++    void (*set_cancellable)(bool) = nullptr;
++    void (*cancel)()              = nullptr;
++
++    common_batch batch;
++
++    server_slot *   slot = nullptr; // set while the pipeline is in use
++    std::deque<run> runs;           // the tokens after slot->prompt.tokens, oldest first
++
++    int32_t id_task       = -1;
++    bool    failed        = false; // do not try again for this task
++    int32_t n_draft       = 0;
++    int32_t n_tested      = 0;
++    int32_t n_hit         = 0;
++    int32_t n_pause       = 0;
++
++    int32_t n_ahead() const {
++        int32_t res = 0;
++        for (const auto & r : runs) {
++            res += (int32_t) r.tokens.size();
++        }
++        return res;
++    }
++
++    void begin(int32_t id_task_new, int32_t n_draft_max) {
++        if (id_task == id_task_new) {
++            return;
++        }
++        id_task  = id_task_new;
++        failed   = false;
++        n_draft  = std::min(N_DRAFT_START, n_draft_max);
++        n_tested = 0;
++        n_hit    = 0;
++        n_pause  = 0;
++    }
++
++    // longer drafts if nearly all tokens are right, shorter ones if most are wrong, none for a while if even that fails
++    void adapt(int32_t n_draft_max) {
++        if (n_tested < N_TESTED_CHECK) {
++            return;
++        }
++        if (10*n_hit >= 8*n_tested) {
++            n_draft = std::min(n_draft + 2, n_draft_max);
++        } else if (2*n_hit < n_tested) {
++            if (n_draft > 1) {
++                n_draft /= 2;
++            } else {
++                n_pause = N_PAUSE;
++            }
++        }
++        n_tested = 0;
++        n_hit    = 0;
++    }
++};
++
+ struct server_context_impl {
+     friend struct server_context;
+ 
+@@ -1130,6 +1202,8 @@ private:
+ 
+     common_speculative_ptr spec;
+ 
++    server_pipeline pipeline;
++
+     bool add_bos_token = true;
+ 
+     int32_t n_ctx; // total context for all clients / slots
+@@ -1552,6 +1626,10 @@ private:
+             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+         }
+ 
++        if (params_base.speculative.draft.pipeline && !pipeline_init()) {
++            spec.reset(); // the draft model would only cost memory and time
++        }
++
+         if (spec) {
+             SRV_TRC("%s", "speculative decoding context initialized\n");
+         } else {
+@@ -1593,6 +1671,10 @@ private:
+             };
+ 
+             slot.callback_on_reset = [this](const server_slot & slot) {
++                if (pipeline.slot == &slot) {
++                    pipeline_stop();
++                }
++
+                 // flush the generated token stats before reset()
+                 if (slot.stats.n_gen > 0) {
+                     metrics_on_prediction(slot);
+@@ -2142,6 +2224,11 @@ private:
+         return true;
+     }
+ 
++    bool accept_special_token(const server_slot & slot, llama_token token) const {
++        return params_base.special ||
++            slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
++    }
++
+     bool process_token(completion_token_output & result, server_slot & slot) {
+         // remember which tokens were sampled - used for repetition penalties during sampling
+         const std::string token_str = result.text_to_send;
+@@ -3560,6 +3647,347 @@ private:
+         return false;
+     }
+ 
++    //
++    // pipelined speculative decoding, see server_pipeline
++    //
++
++    bool pipeline_init() {
++        pipeline = {};
++
++        const bool other_types = std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto type) {
++            return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
++        });
++
++        const char * reason = nullptr;
++
++        if (!spec || !ctx_dft || other_types) {
++            reason = "it needs a draft model and --spec-type draft-simple";
++        } else if (mctx || !params_base.lora_adapters.empty() || params_base.speculative.has_synth()) {
++            reason = "not supported together with multimodal input, LoRA or synthetic acceptance";
++        } else if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
++            reason = "the memory of the model cannot be rolled back";
++        } else if (llama_n_pipeline(ctx_tgt) < 2) {
++            reason = "the model is not completely offloaded to at least two devices";
++        } else if (auto * reg = ggml_backend_reg_by_name("RPC")) {
++            pipeline.set_cancellable = (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_set_cancellable");
++            pipeline.cancel          = (void (*)())     ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_cancel");
++        }
++        if (!reason && (!pipeline.set_cancellable || !pipeline.cancel)) {
++            reason = "the RPC backend cannot cancel batches";
++        }
++        if (reason) {
++            SRV_WRN("pipelined speculative decoding is not available: %s\n", reason);
++            return false;
++        }
++
++        // one more than there are stages, so that the first device does not wait for the draft model
++        pipeline.n_runs_max = llama_n_pipeline(ctx_tgt) + 1;
++        pipeline.batch      = common_batch(ctx_tgt);
++
++        SRV_INF("pipelined speculative decoding enabled, n_runs_max = %d\n", pipeline.n_runs_max);
++
++        return true;
++    }
++
++    // the slot that can use the pipeline now, nullptr if there is none
++    server_slot * pipeline_find_slot() {
++        if (pipeline.n_runs_max == 0) {
++            return nullptr;
++        }
++
++        server_slot * res = nullptr;
++        for (auto & slot : slots) {
++            if (!slot.is_processing()) {
++                continue;
++            }
++            if (res) {
++                return nullptr; // several slots share their batches instead
++            }
++            res = &slot;
++        }
++
++        if (!res || res->state != SLOT_STATE_GENERATING || !res->can_speculate()) {
++            return nullptr;
++        }
++
++        const auto & task = *res->task;
++
++        const bool ok =
++            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
++            !task.is_parent() && !task.is_child() &&
++            !task.params.sampling.backend_sampling &&
++            !res->audio_stream && res->inp_embd.empty() && res->spec_draft.empty() &&
++            res->prompt.n_tokens() + 1 < res->n_ctx; // else the context has to be shifted first
++
++        return ok && !(pipeline.failed && pipeline.id_task == task.id) ? res : nullptr;
++    }
++
++    // returns true if the tokens of the only active slot were generated here
++    bool pipeline_update() {
++        auto & p = pipeline;
++
++        server_slot * slot = pipeline_find_slot();
++
++        if (p.slot && p.slot != slot) {
++            pipeline_stop();
++        }
++        if (!slot) {
++            return false;
++        }
++
++        const int32_t n_draft_max = params_base.speculative.draft.n_max;
++
++        p.slot = slot;
++        p.begin(slot->task->id, n_draft_max);
++
++        // the next token is certain, submit it before the draft model starts
++        bool ok = !p.runs.empty() || pipeline_submit({ slot->sampled });
++
++        while (ok && (int32_t) p.runs.size() < p.n_runs_max) {
++            const auto draft = pipeline_draft();
++            if (draft.empty()) {
++                break;
++            }
++            ok = pipeline_submit(draft);
++        }
++
++        if (!ok) {
++            // most likely the KV cache is full, the normal path knows how to handle that
++            p.failed = true;
++            pipeline_stop();
++            return false;
++        }
++
++        pipeline_verify();
++        p.adapt(n_draft_max);
++
++        return true;
++    }
++
++    // starts the computation of the tokens after the ones that were already submitted
++    bool pipeline_submit(const llama_tokens & tokens) {
++        auto & p = pipeline;
++
++        int32_t out_slot = 0;
++        while (std::any_of(p.runs.begin(), p.runs.end(), [&](const auto & r) { return r.out_slot == out_slot; })) {
++            out_slot++;
++        }
++
++        llama_pos pos = p.slot->prompt.tokens.pos_next() + p.n_ahead();
++
++        p.batch.clear();
++        for (const auto & token : tokens) {
++            p.batch.add(token, pos++, p.slot->id, true);
++        }
++
++        int ret = 0;
++        queue_tasks.yield_to_queue([&]() {
++            llama_set_output_slot(ctx_tgt, out_slot);
++            p.set_cancellable(true);
++            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, p.batch.get());
++            p.set_cancellable(false);
++        });
++
++        if (ret != 0) {
++            SLT_WRN(*p.slot, "failed to submit a batch to the pipeline, n_tokens = %zu, ret = %d\n", tokens.size(), ret);
++            return false;
++        }
++
++        p.runs.push_back({ tokens, out_slot });
++
++        metrics.n_decode++;
++        metrics.n_busy_slots++;
++
++        SLT_DBG(*p.slot, "submitted %zu tokens, n_runs = %zu, n_ahead = %d\n", tokens.size(), p.runs.size(), p.n_ahead());
++
++        return true;
++    }
++
++    // drafts the tokens after the ones that were already submitted
++    llama_tokens pipeline_draft() {
++        auto & p    = pipeline;
++        auto & slot = *p.slot;
++
++        llama_tokens draft;
++
++        const llama_token last    = p.runs.back().tokens.back();
++        const int32_t     n_ahead = p.n_ahead();
++        // the first token ahead is not a drafted one
++        const int32_t     n_max   = std::min(p.n_draft, slot.get_n_draft_max() - (n_ahead - 1));
++
++        if (n_max <= 0 || p.n_pause > 0 || llama_vocab_is_eog(vocab, last)) {
++            return draft;
++        }
++
++        const llama_pos pos_last = slot.prompt.tokens.pos_next() + n_ahead - 1;
++
++        bool ok = true;
++        queue_tasks.yield_to_queue([&]() {
++            ok = pipeline_sync_draft(pos_last);
++            if (!ok) {
++                return;
++            }
++
++            auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
++            dp = {
++                /* .drafting = */ true,
++                /* .n_max    = */ n_max,
++                /* .pos0     = */ pos_last,
++                /* .id_last  = */ last,
++                /* .prompt   = */ &slot.spec_prompt,
++                /* .result   = */ &draft,
++                /* .result_q = */ nullptr,
++                /* .temp     = */ slot.task->params.sampling.temp,
++                /* .seed     = */ slot.task->params.sampling.seed,
++            };
++            common_speculative_draft(spec.get());
++            dp.drafting = false;
++        });
++        if (!ok) {
++            throw std::runtime_error("failed to process the draft batch");
++        }
++
++        slot.stats.n_draft_tokens += draft.size();
++
++        return draft;
++    }
++
++    // makes the memory of the draft model hold exactly the first n_past tokens
++    bool pipeline_sync_draft(llama_pos n_past) {
++        const auto & slot = *pipeline.slot;
++
++        auto * mem = llama_get_memory(ctx_dft);
++        if (!llama_memory_seq_rm(mem, slot.id, n_past, -1)) {
++            return false;
++        }
++
++        llama_pos pos = llama_memory_seq_pos_max(mem, slot.id) + 1;
++        if (pos >= n_past) {
++            return true;
++        }
++
++        llama_tokens tokens;
++        for (llama_pos i = pos; i < (llama_pos) slot.prompt.tokens.size(); i++) {
++            tokens.push_back(slot.prompt.tokens[i]);
++        }
++        for (const auto & r : pipeline.runs) {
++            tokens.insert(tokens.end(), r.tokens.begin(), r.tokens.end());
++        }
++        tokens.resize(n_past - pos);
++
++        common_batch batch_dft(ctx_dft);
++        const size_t n_batch = llama_n_batch(ctx_dft);
++        for (size_t i = 0; i < tokens.size(); i += n_batch) {
++            batch_dft.clear();
++            for (size_t k = i; k < std::min(i + n_batch, tokens.size()); k++) {
++                batch_dft.add(tokens[k], pos++, slot.id, false);
++            }
++            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_dft.get()) != 0) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    // waits for the oldest batch and compares its result with the tokens that were submitted after it
++    void pipeline_verify() {
++        auto & p    = pipeline;
++        auto & slot = *p.slot;
++
++        const auto run = std::move(p.runs.front());
++
++        queue_tasks.yield_to_queue([&]() {
++            llama_set_output_slot(ctx_tgt, run.out_slot);
++            llama_synchronize(ctx_tgt);
++        });
++        p.runs.pop_front();
++
++        int32_t n_tested = 0;
++        int32_t n_hit    = 0;
++
++        for (int32_t i = 0; i < (int32_t) run.tokens.size(); i++) {
++            slot.prompt.tokens.push_back(run.tokens[i]);
++
++            const llama_token id = common_sampler_sample(slot.smpl.get(), ctx_tgt, i);
++            common_sampler_accept(slot.smpl.get(), id, true);
++
++            const llama_token * guess =
++                i + 1 < (int32_t) run.tokens.size() ? &run.tokens[i + 1]           :
++                !p.runs.empty()                     ? &p.runs.front().tokens.front() : nullptr;
++
++            const bool hit = guess && *guess == id;
++
++            slot.stats.n_gen += 1;
++            slot.stats.update_gen_last();
++            p.n_pause = std::max(0, p.n_pause - 1);
++
++            if (guess) {
++                n_tested++;
++                p.n_tested++;
++            }
++            if (hit) {
++                n_hit++;
++                p.n_hit++;
++                slot.stats.n_draft_accepted++;
++            }
++
++            completion_token_output result;
++            result.tok          = id;
++            result.text_to_send = common_token_to_piece(ctx_tgt, id, accept_special_token(slot, id));
++            result.prob         = 1.0f;
++
++            if (slot.task->params.sampling.n_probs > 0) {
++                populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, i);
++            }
++
++            if (!process_token(result, slot)) {
++                slot.print_timings();
++                send_final_response(slot);
++                slot.release(); // stops the pipeline
++                return;
++            }
++
++            if (guess && !hit) {
++                pipeline_drop();
++                break;
++            }
++        }
++
++        if (n_tested > 0) {
++            slot.stats.n_draft_verif_steps++;
++        }
++
++        slot.print_timings_tg();
++
++        SLT_DBG(slot, "verified %zu tokens, hits = %d/%d, n_draft = %d, n_pause = %d\n",
++                run.tokens.size(), n_hit, n_tested, p.n_draft, p.n_pause);
++    }
++
++    // forgets everything after the verified tokens. what a device is computing right now runs to its end,
++    // its result is overwritten later because every device works in the order of submission
++    void pipeline_drop() {
++        pipeline.cancel();
++        pipeline.runs.clear();
++
++        const auto & slot = *pipeline.slot;
++        if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, slot.prompt.tokens.pos_next(), -1)) {
++            GGML_ABORT("failed to remove sequence %d\n", slot.id);
++        }
++    }
++
++    // back to the normal operation, both contexts hold exactly the tokens of the prompt afterwards
++    void pipeline_stop() {
++        pipeline_drop();
++        llama_set_output_slot(ctx_tgt, -1);
++
++        if (!pipeline_sync_draft(pipeline.slot->prompt.tokens.pos_next())) {
++            SLT_WRN(*pipeline.slot, "%s", "failed to update the draft model, clearing the slot\n");
++            slots[pipeline.slot->id].prompt_clear();
++        }
++        pipeline.slot = nullptr;
++    }
++
+     void update_slots() {
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+@@ -3602,6 +4030,16 @@ private:
+             }
+         }
+ 
++        try {
++            if (pipeline_update()) {
++                return;
++            }
++        } catch (const std::exception & e) {
++            SRV_ERR("pipeline_update() failed: %s\n", e.what());
++            abort_all_slots("pipeline_update() failed: " + std::string(e.what()));
++            return;
++        }
++
+         try {
+             scoped_timer t(t_pre_decode, n_pre_decode);
+             pre_decode();
+@@ -3884,7 +4322,8 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                // with a pipeline, drafts are only worth it inside of it, see server_pipeline
++                const int n_draft_max = params_base.speculative.draft.pipeline ? 0 : slot.get_n_draft_max();
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4813,11 +5252,6 @@ private:
+             }
+         });
+ 
+-        auto accept_special_token = [&](server_slot & slot, llama_token token) {
+-            return params_base.special ||
+-                slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+-        };
+-
+         iterate(slots, [&](server_slot & slot) {
+             // optionally send prompt processing progress
+             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
