@@ -1,0 +1,103 @@
+package host
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GotUrBack-Public/RigPool/internal/fakellama"
+	"github.com/GotUrBack-Public/RigPool/internal/llama"
+)
+
+// TestRealLlama runs the pool with real llama.cpp programs and a real model.
+// Both roles run on this machine, connected through a cable that can be cut.
+//
+//	RIGPOOL_E2E_LLAMA_DIR=… RIGPOOL_E2E_MODEL=….gguf go test ./internal/host -run RealLlama
+func TestRealLlama(t *testing.T) {
+	dir, model := os.Getenv("RIGPOOL_E2E_LLAMA_DIR"), os.Getenv("RIGPOOL_E2E_MODEL")
+	if dir == "" || model == "" {
+		t.Skip("RIGPOOL_E2E_LLAMA_DIR and RIGPOOL_E2E_MODEL are not set")
+	}
+	inst, err := llama.Find(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := setup(t, fakellama.Behaviour{}, fakellama.Behaviour{})
+	p.host.Install, p.workerInst = inst, inst
+	p.host.Model, p.host.Ctx = model, 2048
+	p.host.BeatEvery, p.host.BeatTimeout = 0, 0 // the shipped timing
+	p.startWorker(t)
+	p.startHost(t)
+	s := p.waitReady(t)
+	if !s.Shares[0].RPC || s.Shares[0].ModelMiB == 0 {
+		t.Fatalf("the worker holds no part of the model: %+v", s.Shares)
+	}
+
+	ask := func(tokens int, stream bool) *http.Response {
+		body, _ := json.Marshal(map[string]any{
+			"messages":   []map[string]string{{"role": "user", "content": "Tell me a very long story."}},
+			"max_tokens": tokens, "stream": stream, "temperature": 0, "ignore_eos": true,
+		})
+		c := &http.Client{Timeout: 2 * time.Minute}
+		resp, err := c.Post(p.url+"/v1/chat/completions", "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	answer := func() string {
+		resp := ask(16, false)
+		defer resp.Body.Close()
+		var r struct {
+			Choices []struct{ Message struct{ Content string } }
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&r); err != nil || len(r.Choices) != 1 || r.Choices[0].Message.Content == "" {
+			t.Fatalf("no answer: %+v %v", r, err)
+		}
+		return r.Choices[0].Message.Content
+	}
+	before := answer()
+
+	resp := ask(1900, true)
+	defer resp.Body.Close()
+	r := bufio.NewReader(resp.Body)
+	for range 10 {
+		if _, err := r.ReadString('\n'); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cut := time.Now()
+	p.cable.set(p.cable.target, true)
+	rest, err := io.ReadAll(r)
+	if err != nil || strings.Contains(string(rest), "[DONE]") || !strings.Contains(string(rest), "nicht mehr erreichbar") {
+		t.Fatalf("client is not told what happened: %v …%s", err, rest[max(0, len(rest)-300):])
+	}
+	t.Logf("failure reported after %.1f s", time.Since(cut).Seconds())
+
+	p.cable.set(p.cable.target, false)
+	p.waitReady(t)
+	if after := answer(); after != before {
+		t.Fatalf("different answer after recovery: %q, before %q", after, before)
+	}
+}
+
+func (p *pool) waitReady(t *testing.T) State {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Minute); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if s := p.host.State(); s.Phase == Ready {
+			return s
+		}
+		select {
+		case err := <-p.result:
+			t.Fatalf("gave up: %v", err)
+		default:
+		}
+	}
+	t.Fatalf("not ready: %+v", p.host.State())
+	return State{}
+}

@@ -1,0 +1,181 @@
+package llama
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/GotUrBack-Public/RigPool/internal/proc"
+)
+
+const (
+	defaultMarginMiB = 1024 // llama.cpp's own default per device
+	fitTimeout       = 3 * time.Minute
+)
+
+// FitRequest describes the model and the memory that is really free.
+type FitRequest struct {
+	RPCAddr  string
+	Model    string
+	Ctx      int
+	Parallel int
+	Devices  []Device // as listed by Install.Devices, in that order
+	// RealFreeMiB corrects llama.cpp's free memory by device name.
+	RealFreeMiB map[string]uint64
+	HostFreeMiB uint64
+}
+
+// Share is the memory one device has to provide.
+type Share struct {
+	Name     string `json:"name"`
+	RPC      bool   `json:"rpc"`
+	Host     bool   `json:"host"`
+	ModelMiB uint64 `json:"model_mib"`
+	NeedMiB  uint64 `json:"need_mib"`
+	FreeMiB  uint64 `json:"free_mib"`
+}
+
+// Plan is a distribution that was checked against the free memory.
+type Plan struct {
+	Args   []string
+	Shares []Share
+}
+
+// NotFitError lists every device that lacks memory.
+type NotFitError struct{ Short []Share }
+
+func (e *NotFitError) Error() string {
+	parts := make([]string, len(e.Short))
+	for i, s := range e.Short {
+		parts[i] = fmt.Sprintf("%s braucht %s, frei sind %s", s.Name, GiB(s.NeedMiB), GiB(s.FreeMiB))
+	}
+	return "das Modell passt nicht in den gemeinsamen Speicher: " + strings.Join(parts, "; ")
+}
+
+// GiB formats a MiB amount for people.
+func GiB(mib uint64) string {
+	return strings.Replace(fmt.Sprintf("%.1f GiB", float64(mib)/1024), ".", ",", 1)
+}
+
+// Fit lets llama.cpp plan the distribution without loading weights and then
+// checks the result. The second step is needed because llama.cpp treats the
+// main PC's RAM as unlimited and reports success even if it is not enough.
+func (in Install) Fit(ctx context.Context, r FitRequest) (Plan, error) {
+	ctx, cancel := context.WithTimeout(ctx, fitTimeout)
+	defer cancel()
+	base := []string{"--rpc", r.RPCAddr, "-m", r.Model, "-np", strconv.Itoa(r.Parallel), "--split-mode", "layer"}
+
+	args := append(append([]string{}, base...), "-c", strconv.Itoa(r.Ctx))
+	if m := margins(r.Devices, r.RealFreeMiB); m != "" {
+		args = append(args, "-fitt", m)
+	}
+	out, errOut, err := proc.Run(ctx, in.FitPath, args, Env())
+	if err != nil {
+		return Plan{}, fmt.Errorf("llama.cpp kann das Modell nicht planen: %s", reason(err, errOut))
+	}
+	planArgs, err := parsePlanArgs(out)
+	if err != nil {
+		return Plan{}, err
+	}
+
+	args = append(append([]string{}, base...), planArgs...)
+	out, errOut, err = proc.Run(ctx, in.FitPath, append(args, "-fitp", "on", "--log-jsonl"), Env())
+	if err != nil {
+		return Plan{}, fmt.Errorf("llama.cpp kann den Speicherbedarf nicht berechnen: %s", reason(err, errOut))
+	}
+	shares, err := parseBreakdown(out)
+	if err != nil {
+		return Plan{}, err
+	}
+	var short []Share
+	for i := range shares {
+		s := &shares[i]
+		if s.Host {
+			s.FreeMiB = r.HostFreeMiB
+		} else if free, ok := r.RealFreeMiB[s.Name]; ok {
+			s.FreeMiB = min(s.FreeMiB, free)
+		}
+		if s.NeedMiB > s.FreeMiB {
+			short = append(short, *s)
+		}
+	}
+	if short != nil {
+		return Plan{}, &NotFitError{Short: short}
+	}
+	return Plan{Args: planArgs, Shares: shares}, nil
+}
+
+// margins raises the safety margin of devices whose free memory llama.cpp
+// overestimates, so that it plans with the real value.
+func margins(devs []Device, real map[string]uint64) string {
+	if len(devs) == 0 {
+		return ""
+	}
+	parts := make([]string, len(devs))
+	for i, d := range devs {
+		m := uint64(defaultMarginMiB)
+		if free, ok := real[d.Name]; ok && free < d.FreeMiB {
+			m += d.FreeMiB - free
+		}
+		parts[i] = strconv.FormatUint(m, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+// parsePlanArgs reads the line llama-fit-params prints for use in a shell,
+// for example: -c 4096 -ngl 30 -ts 20,10 -ot "blk\.1\..*=CPU"
+func parsePlanArgs(out string) ([]string, error) {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "-c ") {
+			continue
+		}
+		var args []string
+		for i, part := range strings.Split(line, `"`) {
+			if i%2 == 1 {
+				args = append(args, part) // inside quotes: one argument
+			} else {
+				args = append(args, strings.Fields(part)...)
+			}
+		}
+		if strings.Count(line, `"`)%2 != 0 || len(args)%2 != 0 {
+			break
+		}
+		return args, nil
+	}
+	return nil, errors.New("llama-fit-params hat keinen verwertbaren Plan ausgegeben")
+}
+
+func parseBreakdown(out string) ([]Share, error) {
+	for _, line := range strings.Split(out, "\n") {
+		var msg struct {
+			Type string `json:"type"`
+			Data struct {
+				Unit string `json:"unit"`
+				Rows []struct {
+					Kind, Name, Description string
+					Free, Self, Model       uint64
+				} `json:"rows"`
+			} `json:"data"`
+		}
+		if json.Unmarshal([]byte(line), &msg) != nil || msg.Type != "fit_memory_breakdown" {
+			continue
+		}
+		if msg.Data.Unit != "MiB" || len(msg.Data.Rows) == 0 {
+			break
+		}
+		var shares []Share
+		for _, r := range msg.Data.Rows {
+			shares = append(shares, Share{
+				Name: r.Name, RPC: strings.HasPrefix(r.Name, "RPC"), Host: r.Kind == "host",
+				ModelMiB: r.Model, NeedMiB: r.Self, FreeMiB: r.Free,
+			})
+		}
+		return shares, nil
+	}
+	return nil, errors.New("llama-fit-params hat keine Speicheraufstellung ausgegeben")
+}
