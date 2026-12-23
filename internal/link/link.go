@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/GotUrBack-Public/RigPool/internal/identity"
@@ -39,6 +40,29 @@ func (e *PeerMismatchError) Error() string {
 func IsRejection(err error) bool {
 	var op *net.OpError
 	return errors.As(err, &op) && op.Op == "remote error"
+}
+
+// clientConn keeps the refusal of the other PC for a write that fails because
+// of it.
+type clientConn struct {
+	*tls.Conn
+	rejection atomic.Pointer[error]
+}
+
+func (c *clientConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if IsRejection(err) {
+		c.rejection.Store(&err)
+	}
+	return n, err
+}
+
+func (c *clientConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if r := c.rejection.Load(); err != nil && r != nil {
+		err = *r
+	}
+	return n, err
 }
 
 // tlsConfig pins the peer's public key. There is no CA, so the standard chain
@@ -105,7 +129,7 @@ func Dial(ctx context.Context, addr string, self *identity.Identity, peer identi
 			raw.Close()
 			return nil, err
 		}
-		return conn, nil
+		return &clientConn{Conn: conn}, nil
 	}
 	return nil, lastErr
 }

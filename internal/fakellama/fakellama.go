@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,10 +28,14 @@ type Behaviour struct {
 	NeedRPC    int // MiB the model needs on the worker
 	NeedHost   int // MiB the model needs in the main PC's RAM
 	FitFails   bool
-	RPCCrashes bool // ggml-rpc-server dies at start
+	RPCCrashes bool          // ggml-rpc-server dies at start
+	RPCLives   time.Duration // ggml-rpc-server dies after this time
 	Loading    time.Duration
 	PlanTime   time.Duration // the plan fails if the worker is gone afterwards
 	SlowStart  time.Duration // before llama-server connects to the worker
+	Unpatched  bool          // llama-server without RigPool's patch
+	NeedDraft  int           // MiB the draft model needs in the main PC's RAM
+	DraftOff   string        // reason why llama-server does not guess ahead
 }
 
 const configName = "fake.json"
@@ -138,6 +143,12 @@ func rpcServer(b Behaviour) {
 		fmt.Fprintln(os.Stderr, "/src/fake.cpp:1: kein Treiber gefunden")
 		os.Exit(1)
 	}
+	if b.RPCLives > 0 {
+		time.AfterFunc(b.RPCLives, func() {
+			fmt.Fprintln(os.Stderr, "/src/fake.cpp:2: Treiber abgestürzt")
+			os.Exit(1)
+		})
+	}
 	fmt.Println("Starting RPC server v12.0.0\nDevices:\n  CPU: Testprozessor (16000 MiB, 16000 MiB free)\n  transport      : TCP")
 	ln, err := net.Listen("tcp4", net.JoinHostPort(arg("-H"), arg("-p")))
 	if err != nil {
@@ -153,20 +164,37 @@ func rpcServer(b Behaviour) {
 	}
 }
 
-func dialRPC() (net.Conn, *bufio.Reader, bool) {
-	c, err := net.Dial("tcp4", arg("--rpc"))
-	if err != nil {
-		return nil, nil, false
+// rpcs are the connections to all rpc-servers from the command line.
+type rpcs []*bufio.ReadWriter
+
+func dialRPC() (all rpcs, ok []bool) {
+	for _, addr := range strings.Split(arg("--rpc"), ",") {
+		c, err := net.Dial("tcp4", addr)
+		if err != nil {
+			all, ok = append(all, nil), append(ok, false)
+			continue
+		}
+		rw := bufio.NewReadWriter(bufio.NewReader(c), bufio.NewWriter(c))
+		all, ok = append(all, rw), append(ok, roundTrip(rw))
 	}
-	r := bufio.NewReader(c)
-	return c, r, roundTrip(c, r)
+	return all, ok
 }
 
-func roundTrip(c net.Conn, r *bufio.Reader) bool {
-	if _, err := io.WriteString(c, "x\n"); err != nil {
+func (all rpcs) work() bool {
+	for _, rw := range all {
+		if rw == nil || !roundTrip(rw) {
+			return false
+		}
+	}
+	return true
+}
+
+func roundTrip(rw *bufio.ReadWriter) bool {
+	rw.WriteString("x\n")
+	if rw.Flush() != nil {
 		return false
 	}
-	_, err := r.ReadString('\n')
+	_, err := rw.ReadString('\n')
 	return err == nil
 }
 
@@ -175,16 +203,34 @@ func server(b Behaviour) {
 		fmt.Fprintf(os.Stderr, "version: 1.2.0-dev (build 13368, commit %s)\n", b.Commit)
 		return
 	}
-	if !has("--list-devices") {
+	if !has("--list-devices") && !has("--help") {
 		time.Sleep(b.SlowStart)
 	}
-	conn, r, ok := dialRPC()
-	if has("--list-devices") {
-		fmt.Println("Available devices:")
-		if ok {
-			fmt.Printf("  RPC0: %s (16000 MiB, 16000 MiB free)\n", arg("--rpc"))
+	if has("--help") {
+		fmt.Println("--rpc SERVERS\n--spec-type TYPES")
+		if !b.Unpatched {
+			fmt.Println("--spec-draft-pipeline")
 		}
 		return
+	}
+	conns, ok := dialRPC()
+	if has("--list-devices") {
+		fmt.Println("Available devices:")
+		n := 0
+		for i, addr := range strings.Split(arg("--rpc"), ",") {
+			if ok[i] {
+				fmt.Printf("  RPC%d: %s (16000 MiB, 16000 MiB free)\n", n, addr)
+				n++
+			}
+		}
+		return
+	}
+	if has("--spec-draft-pipeline") {
+		state := "enabled, n_runs_max = 3"
+		if b.DraftOff != "" {
+			state = "is not available: " + b.DraftOff
+		}
+		fmt.Fprintln(os.Stderr, "0.00.000.002 I srv  pipeline_ini: pipelined speculative decoding "+state)
 	}
 	start := time.Now()
 	mux := http.NewServeMux()
@@ -206,7 +252,7 @@ func server(b Behaviour) {
 		json.NewDecoder(req.Body).Decode(&body)
 		w.Header().Set("Content-Type", "text/event-stream")
 		for range body.MaxTokens {
-			if !ok || !roundTrip(conn, r) {
+			if !conns.work() {
 				fmt.Fprintln(os.Stderr, "/src/ggml-rpc.cpp:32: Remote RPC server crashed or returned malformed response")
 				os.Exit(134)
 			}
@@ -223,12 +269,16 @@ func server(b Behaviour) {
 }
 
 func fit(b Behaviour) {
-	c, r, ok := dialRPC()
-	if ok {
-		defer c.Close()
+	need := func(rows string) {
+		fmt.Println(`{"type":"fit_memory_breakdown","data":{"unit":"MiB","rows":[` + rows + `]}}`)
 	}
+	if arg("--rpc") == "" { // the draft model, which stays on this PC
+		need(fmt.Sprintf(`{"kind":"host","name":"Host","self":%d,"model":%d}`, b.NeedDraft, b.NeedDraft))
+		return
+	}
+	conns, ok := dialRPC()
 	time.Sleep(b.PlanTime)
-	if ok && !roundTrip(c, r) {
+	if !slices.Contains(ok, false) && !conns.work() {
 		fmt.Fprintln(os.Stderr, "/src/ggml-rpc.cpp:32: recv failed (bytes_recv=0, size_to_recv=8)")
 		os.Exit(1)
 	}
@@ -240,6 +290,9 @@ func fit(b Behaviour) {
 		fmt.Printf("-c %s -ngl -1\n", arg("-c"))
 		return
 	}
-	fmt.Printf(`{"type":"fit_memory_breakdown","data":{"unit":"MiB","rows":[{"kind":"device","name":"RPC0","free":16000,"self":%d,"model":%d},{"kind":"host","name":"Host","self":%d,"model":%d}]}}`+"\n",
-		b.NeedRPC, b.NeedRPC, b.NeedHost, b.NeedHost)
+	rows := ""
+	for i := range ok {
+		rows += fmt.Sprintf(`{"kind":"device","name":"RPC%d","free":16000,"self":%d,"model":%d},`, i, b.NeedRPC, b.NeedRPC)
+	}
+	need(rows + fmt.Sprintf(`{"kind":"host","name":"Host","self":%d,"model":%d}`, b.NeedHost, b.NeedHost))
 }

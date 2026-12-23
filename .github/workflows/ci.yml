@@ -10,19 +10,93 @@ permissions:
 
 env:
   LLAMA_BUILD: b13368
+  LLAMA_COMMIT: 7b923e60af99239b876f33c192b736623ab573cf
   MODEL_URL: https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf
   MODEL_SHA256: 2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d
+  # A larger model of the same family, for guessing ahead.
+  TARGET_URL: https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/7be6f65f1db715fe5dc5a4634c0d459b4eed42ec/SmolLM2-360M-Instruct-Q4_K_M.gguf
+  TARGET_SHA256: 2fa3f013dcdd7b99f9b237717fa0b12d75bbb89984cc1274be1471a465bac9c2
 
 jobs:
+  # The add-on for guessing ahead: the llama.cpp files that RigPool's patch
+  # changes, built like the official packages so that they fit into them.
+  addon:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-22.04 # the same system as for the official package
+          - name: windows-x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: addon
+          key: addon-${{ matrix.name }}-${{ hashFiles('llama.cpp/*.patch', 'llama.cpp/pack.sh', '.github/workflows/ci.yml') }}
+      - name: Fetch and patch llama.cpp
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git -c init.defaultBranch=main init -q src
+          cd src
+          git config core.autocrlf false
+          git fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "$LLAMA_COMMIT"
+          git checkout -q FETCH_HEAD
+          git apply --whitespace=nowarn ../llama.cpp/rigpool.patch
+      - name: Build on Linux
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy build-essential libssl-dev ninja-build
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release $FLAGS \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+          cmake --build build --target llama-server ggml-rpc
+        env: &flags
+          FLAGS: >-
+            -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF -DGGML_RPC=ON
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON
+            -DLLAMA_BUILD_NUMBER=13368 -DLLAMA_BUILD_COMMIT=7b923e6
+      - name: Compiler of the official Windows package
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        run: |
+          choco install -y --no-progress ninja
+          choco install -y --no-progress llvm --version=22.1.8 --allow-downgrade
+          echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+      - name: Build on Windows
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release %FLAGS% -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake -DLLAMA_BUILD_BORINGSSL=ON || exit /b 1
+          cmake --build build --target llama-server ggml-rpc || exit /b 1
+        env: *flags
+      - name: Pack
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash llama.cpp/pack.sh build/bin src/LICENSE addon
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rigpool-llama-${{ env.LLAMA_BUILD }}-${{ matrix.name }}
+          path: addon
+          if-no-files-found: error
+
   test:
+    needs: addon
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            addon: linux-x64
             archive: bin-ubuntu-x64.tar.gz
             sha256: 20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83
           - os: windows-latest
+            addon: windows-x64
             archive: bin-win-cpu-x64.zip
             sha256: 6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f
     runs-on: ${{ matrix.os }}
@@ -47,13 +121,14 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: e2e
-          key: e2e-${{ env.LLAMA_BUILD }}-${{ matrix.archive }}-${{ env.MODEL_SHA256 }}
-      - name: Fetch llama.cpp and a small model
+          key: e2e-${{ env.LLAMA_BUILD }}-${{ matrix.archive }}-${{ env.MODEL_SHA256 }}-${{ env.TARGET_SHA256 }}
+      - name: Fetch llama.cpp and two small models
         run: |
           mkdir -p e2e && cd e2e
           [ -f llama ] || curl -fsSL --retry 3 -o llama "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/llama-$LLAMA_BUILD-${{ matrix.archive }}"
           [ -f model.gguf ] || curl -fsSL --retry 3 -o model.gguf "$MODEL_URL"
-          printf '%s  llama\n%s  model.gguf\n' "${{ matrix.sha256 }}" "$MODEL_SHA256" | sha256sum -c -
+          [ -f target.gguf ] || curl -fsSL --retry 3 -o target.gguf "$TARGET_URL"
+          printf '%s  llama\n%s  model.gguf\n%s  target.gguf\n' "${{ matrix.sha256 }}" "$MODEL_SHA256" "$TARGET_SHA256" | sha256sum -c -
       - name: Unpack
         run: |
           mkdir llama
@@ -71,3 +146,18 @@ jobs:
             RIGPOOL_E2E_LLAMA_DIR=$(cygpath -w "$RIGPOOL_E2E_LLAMA_DIR") RIGPOOL_E2E_MODEL=$(cygpath -w "$RIGPOOL_E2E_MODEL")
           fi
           go test -count=1 -v -run RealLlama ./internal/host
+      - uses: actions/download-artifact@v8
+        with:
+          name: rigpool-llama-${{ env.LLAMA_BUILD }}-${{ matrix.addon }}
+          path: addon
+      - name: Guessing ahead gives the same answers
+        run: |
+          rpc=$(find "$PWD/llama" -name 'ggml-rpc-server*' -type f | head -n 1)
+          cp -a "$(dirname "$rpc")" patched
+          cp addon/* patched/
+          chmod +x patched/llama-server*
+          export RIGPOOL_E2E_PATCHED_DIR=$PWD/patched RIGPOOL_E2E_TARGET=$PWD/e2e/target.gguf RIGPOOL_E2E_DRAFT=$PWD/e2e/model.gguf
+          if [ "$RUNNER_OS" = Windows ]; then
+            for v in RIGPOOL_E2E_PATCHED_DIR RIGPOOL_E2E_TARGET RIGPOOL_E2E_DRAFT; do export "$v=$(cygpath -w "${!v}")"; done
+          fi
+          go test -count=1 -v -run 'RealSpeculation|RealEmptyTensor' ./internal/host

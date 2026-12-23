@@ -107,6 +107,7 @@ type pool struct {
 	workerID   *identity.Identity
 	workerInst llama.Install
 	workerRAM  func() (uint64, error) // nil for the real one
+	workerCPUs int                    // threads, 0 for the default
 	stopWorker func()
 	result     chan error
 }
@@ -145,7 +146,7 @@ func (p *pool) startWorker(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	agent, mainID := &worker.Agent{Install: p.workerInst, FreeRAM: p.workerRAM}, p.host.Self.ID
+	agent, mainID := &worker.Agent{Install: p.workerInst, FreeRAM: p.workerRAM, Threads: p.workerCPUs}, p.host.Self.ID
 	go func() { defer close(done); agent.Run(ctx, ln, p.workerID, mainID) }()
 	var once sync.Once
 	p.stopWorker = func() { once.Do(func() { cancel(); <-done }) }
@@ -375,5 +376,86 @@ func TestLlamaServerWantsTheKey(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("llama-server answers other programs with %d", resp.StatusCode)
+	}
+}
+
+// guessing is a pool with a draft model, so this PC is a second stage.
+func guessing(t *testing.T, mainB fakellama.Behaviour) *pool {
+	t.Helper()
+	p := setup(t, mainB, fakellama.Behaviour{})
+	p.host.Draft = filepath.Join(t.TempDir(), "Klein-Q4.gguf")
+	if err := os.WriteFile(p.host.Draft, []byte("GGUF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.startWorker(t)
+	p.startHost(t)
+	return p
+}
+
+func TestGuessingAhead(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 100, NeedHost: 1, NeedDraft: 7})
+	s := p.waitFor(t, Ready, "")
+	if s.Draft != "Klein-Q4" || s.DraftOff != "" {
+		t.Fatalf("speculation not reported as running: %+v", s)
+	}
+	if len(s.Shares) != 4 || !strings.HasPrefix(s.Shares[1].Name, "dieser PC (") || s.Shares[3].NeedMiB != 7 {
+		t.Fatalf("this PC must be the last stage and the draft model must be listed: %+v", s.Shares)
+	}
+	if b, _ := io.ReadAll(p.chat(t, 3).Body); strings.Count(string(b), `"content":"a"`) != 3 {
+		t.Fatalf("%s", b)
+	}
+}
+
+func TestReasonForNotGuessingIsShown(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 100, DraftOff: "the memory of the model cannot be rolled back"})
+	if s := p.waitFor(t, Ready, ""); !strings.Contains(s.DraftOff, "nicht zurücknehmen") {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestWithoutRoomForTheDraftModelTheRestRuns(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 1, NeedDraft: 1 << 30})
+	s := p.waitFor(t, Ready, "")
+	if !strings.Contains(s.DraftOff, "reicht der Speicher nicht: dieser PC") || len(s.Shares) != 2 {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestModelTooLargeEvenWithoutDraft(t *testing.T) {
+	t.Parallel()
+	guessing(t, fakellama.Behaviour{NeedRPC: 1 << 30, NeedDraft: 1}).fails(t, "passt nicht in den gemeinsamen Speicher")
+}
+
+func TestOwnStageDiesWhileIdle(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 100, RPCLives: 2 * time.Second})
+	p.waitFor(t, Ready, "")
+	p.waitFor(t, Failed, "diesem PC ist ggml-rpc-server ausgefallen: abgebrochen (exit status 1): Treiber abgestürzt")
+}
+
+func TestOwnStageDiesDuringTheCheck(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 100, RPCLives: 700 * time.Millisecond, PlanTime: 2 * time.Second})
+	p.waitFor(t, Failed, "diesem PC ist ggml-rpc-server ausgefallen: abgebrochen (exit status 1): Treiber abgestürzt")
+}
+
+func TestWorkerLostWhileGuessing(t *testing.T) {
+	t.Parallel()
+	p := guessing(t, fakellama.Behaviour{NeedRPC: 100})
+	p.waitFor(t, Ready, "")
+	p.stopWorker()
+	p.waitFor(t, Failed, "erreichbar")
+	p.startWorker(t)
+	p.waitFor(t, Ready, "")
+}
+
+func TestDraftAndStageShareTheProcessor(t *testing.T) {
+	for processors, want := range map[int][2]int{1: {1, 1}, 4: {1, 1}, 8: {3, 1}, 16: {6, 2}, 32: {12, 4}} {
+		if stage, draft := shareThreads(processors); stage != want[0] || draft != want[1] {
+			t.Errorf("%d processors: %d and %d threads, want %v", processors, stage, draft, want)
+		}
 	}
 }

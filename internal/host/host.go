@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +24,6 @@ import (
 	"github.com/GotUrBack-Public/RigPool/internal/llama"
 	"github.com/GotUrBack-Public/RigPool/internal/proc"
 	"github.com/GotUrBack-Public/RigPool/internal/sysmem"
-	"github.com/GotUrBack-Public/RigPool/internal/worker"
 )
 
 // sessionTimeout leaves the worker time to load its GPU drivers.
@@ -48,6 +49,9 @@ type State struct {
 	Model   string        `json:"model"`
 	Worker  string        `json:"worker"`
 	Shares  []llama.Share `json:"shares,omitempty"`
+	// Draft is the model that guesses ahead, DraftOff says why it does not.
+	Draft    string `json:"draft,omitempty"`
+	DraftOff string `json:"draft_off,omitempty"`
 }
 
 // Host is the main PC.
@@ -57,6 +61,8 @@ type Host struct {
 	WorkerAddr string
 	WorkerID   identity.ID
 	Model      string
+	Draft      string // small model that guesses ahead, empty to switch it off
+	DraftMax   int    // upper limit for one guess, 0 for the default
 	Ctx        int
 	Parallel   int
 	APIKey     string
@@ -193,10 +199,39 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 		return false, err
 	}
 	defer tunnel.Close()
+	pcs := []pc{{addr: tunnel.Addr(), name: name, devices: st.Session.Devices, freeRAM: st.FreeRAMMiB}}
+
+	var local *llama.RPCServer
+	if h.Draft != "" {
+		// To guess ahead, this PC has to be a stage of the pipeline like every
+		// other: llama.cpp waits for the previous stage if it uses the GPU
+		// directly. As the last stage it is also the one that checks.
+		threads, _ := shareThreads(runtime.NumCPU())
+		if local, err = h.Install.StartRPC(ctx, llama.RPCOptions{Threads: threads}); err != nil {
+			return false, h.explainExit(ctx, client, name, st.Session.ID, fmt.Errorf("auf diesem PC: %w", err))
+		}
+		defer local.Stop()
+		pcs = append(pcs, pc{addr: local.Addr, name: "dieser PC", devices: local.Devices})
+	}
+
+	exit := func(err error) error {
+		if local != nil && !local.Alive() && ctx.Err() == nil {
+			return fmt.Errorf("auf diesem PC ist ggml-rpc-server ausgefallen: %s", local.Problem())
+		}
+		return h.explainExit(ctx, client, name, st.Session.ID, err)
+	}
 
 	h.set(State{Phase: Checking, Message: "Prüfe, ob das Modell passt", Worker: name})
 	slog.Info("Worker verbunden, prüfe Speicher", "worker", name)
-	plan, err := h.plan(ctx, tunnel.Addr(), st)
+	plan, opts, err := h.plan(ctx, pcs)
+	draftOff := ""
+	var notFit *llama.NotFitError
+	if local != nil && errors.As(err, &notFit) {
+		draftOff = "zusammen mit dem Draft-Modell reicht der Speicher nicht: " + notFit.Numbers()
+		local.Stop()
+		local = nil
+		plan, opts, err = h.plan(ctx, pcs[:1])
+	}
 	if err != nil {
 		// Without the worker llama.cpp fails in many ways that look like a
 		// broken or too large model. Its agent needs a moment to notice.
@@ -204,38 +239,68 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 		case <-ctx.Done():
 		case <-time.After(300 * time.Millisecond):
 		}
-		return false, h.explainExit(ctx, client, name, st.Session.ID, err)
+		return false, exit(err)
 	}
 	for _, s := range plan.Shares {
 		slog.Info("Verteilung", "wo", s.Name, "belegt", llama.GiB(s.NeedMiB), "frei", llama.GiB(s.FreeMiB))
 	}
 
-	port, err := worker.FreePort()
-	if err != nil {
+	if opts.Port, err = llama.FreePort(); err != nil {
 		return false, err
 	}
 	h.set(State{Phase: Loading, Message: "Modell wird geladen", Worker: name, Shares: plan.Shares})
 	slog.Info("Modell wird geladen, der Anteil des Workers geht dabei durchs Netz")
-	srv, err := proc.Start(h.Install.ServerPath, llama.ServerArgs(tunnel.Addr(), h.Model, port, h.Parallel, plan.Args),
+	pipeline := make(chan string, 1) // empty if it runs, else the reason
+	srv, err := proc.Start(h.Install.ServerPath, llama.ServerArgs(opts),
 		append(llama.Env(), "LLAMA_API_KEY="+h.backendKey), // or any website in this PC's browser could use it
-		func(line string) { slog.Debug("llama-server", "ausgabe", line) })
+		func(line string) {
+			slog.Debug("llama-server", "ausgabe", line)
+			if reason, ok := llama.PipelineState(line); ok {
+				select {
+				case pipeline <- reason:
+				default:
+				}
+			}
+		})
 	if err != nil {
 		return false, fmt.Errorf("llama-server startet nicht: %w", err)
 	}
 	defer srv.Stop()
 
-	backend := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	backend := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(opts.Port))}
 	if err := waitHealthy(ctx, srv, backend); err != nil {
-		return false, h.explainExit(ctx, client, name, st.Session.ID, err)
+		return false, exit(err)
 	}
-	h.setReady(State{Phase: Ready, Message: "Bereit", Worker: name, Shares: plan.Shares}, backend)
+	ready := State{Phase: Ready, Message: "Bereit", Worker: name, Shares: plan.Shares}
+	if h.Draft != "" {
+		ready.Draft = modelName(h.Draft)
+		if ready.DraftOff = draftOff; opts.Draft != "" {
+			select { // the line can arrive later than the answer to the health check
+			case ready.DraftOff = <-pipeline:
+			case <-time.After(2 * time.Second):
+				ready.DraftOff = "llama-server meldet nicht, dass es läuft"
+			}
+		}
+		if ready.DraftOff == "" {
+			slog.Info("Vorausraten ist an", "draft", ready.Draft)
+		} else {
+			slog.Warn("Vorausraten ist aus, das Modell läuft normal weiter", "grund", ready.DraftOff)
+		}
+	}
+	h.setReady(ready, backend)
 	slog.Info("Bereit")
 
+	var localDone <-chan struct{}
+	if local != nil {
+		localDone = local.Done()
+	}
 	select {
 	case <-ctx.Done():
 		err = context.Cause(ctx)
 	case <-srv.Done():
-		err = h.explainExit(ctx, client, name, st.Session.ID, exitError(srv))
+		err = exit(exitError(srv))
+	case <-localDone: // llama-server would only notice with the next request
+		err = exit(nil)
 	}
 	// Publish the reason before llama-server is stopped, so that requests cut
 	// off by the stop can already name it.
@@ -243,39 +308,100 @@ func (h *Host) session(parent context.Context) (wasReady bool, err error) {
 	return true, err
 }
 
-func (h *Host) plan(ctx context.Context, rpcAddr string, st ctl.Status) (llama.Plan, error) {
-	devs, err := h.Install.Devices(ctx, rpcAddr)
+// pc is one PC that takes part through a ggml-rpc-server.
+type pc struct {
+	addr    string
+	name    string
+	devices []llama.Device
+	freeRAM uint64 // only known for other PCs
+}
+
+// plan distributes the model. The first PC is the worker, a second one is this
+// PC itself, which only takes part through RPC while guessing ahead.
+func (h *Host) plan(ctx context.Context, pcs []pc) (llama.Plan, llama.ServerOptions, error) {
+	fail := func(err error) (llama.Plan, llama.ServerOptions, error) {
+		return llama.Plan{}, llama.ServerOptions{}, err
+	}
+	opts := llama.ServerOptions{Model: h.Model, Parallel: h.Parallel}
+	for _, p := range pcs {
+		opts.RPC = append(opts.RPC, p.addr)
+	}
+	listed, err := h.Install.Devices(ctx, opts.RPC...)
 	if err != nil {
-		return llama.Plan{}, err
-	}
-	names := map[string]string{}
-	realFree := map[string]uint64{}
-	n := 0
-	for _, d := range devs {
-		if d.Description != rpcAddr {
-			names[d.Name] = "dieser PC (" + d.Name + ")"
-			continue
-		}
-		if n < len(st.Session.Devices) {
-			wd := st.Session.Devices[n]
-			names[d.Name] = st.Hostname + " (" + wd.Name + ")"
-			if wd.IsCPU() {
-				realFree[d.Name] = st.FreeRAMMiB
-			}
-		}
-		n++
-	}
-	// llama-server would silently continue without a missing worker.
-	if n != len(st.Session.Devices) {
-		return llama.Plan{}, fmt.Errorf("llama.cpp erreicht %s nicht über den Tunnel (%d von %d Geräten sichtbar)", st.Hostname, n, len(st.Session.Devices))
+		return fail(err)
 	}
 	hostFree, err := sysmem.AvailableMiB()
 	if err != nil {
-		return llama.Plan{}, err
+		return fail(err)
 	}
+
+	var draft *llama.Share
+	var draftHost uint64
+	if len(pcs) > 1 {
+		opts.Draft, opts.DraftMax = h.Draft, h.DraftMax
+		_, opts.DraftThreads = shareThreads(runtime.NumCPU())
+		own := &pcs[1]
+		if d := own.devices[0]; !d.IsCPU() && slices.ContainsFunc(listed, func(l llama.Device) bool { return l.Name == d.Name }) {
+			opts.DraftDevice = d.Name
+		}
+		onDevice, onHost, err := h.Install.Need(ctx, h.Draft, opts.DraftDevice, h.Ctx, h.Parallel)
+		if err != nil {
+			return fail(setupf("Draft-Modell: %w", err))
+		}
+		draft = &llama.Share{Name: "dieser PC, Draft-Modell", NeedMiB: onDevice + onHost, FreeMiB: hostFree}
+		if opts.DraftDevice != "" {
+			draft.FreeMiB = own.devices[0].FreeMiB
+			if onDevice > draft.FreeMiB {
+				return fail(&llama.NotFitError{Short: []llama.Share{*draft}})
+			}
+			own.devices = slices.Clone(own.devices)
+			own.devices[0].FreeMiB -= min(own.devices[0].FreeMiB, onDevice)
+		}
+		draftHost = min(onHost, hostFree)
+		own.freeRAM = hostFree - draftHost
+	}
+
+	names := map[string]string{}
+	owner := map[string]int{}
+	realFree := map[string]uint64{}
+	seen := make([]int, len(pcs))
+	devs := listed[:0:0]
+	for _, d := range listed {
+		i := slices.IndexFunc(pcs, func(p pc) bool { return p.addr == d.Description })
+		if i < 0 {
+			if len(pcs) == 1 {
+				names[d.Name] = "dieser PC (" + d.Name + ")"
+				devs = append(devs, d)
+			}
+			continue
+		}
+		if seen[i] < len(pcs[i].devices) {
+			own := pcs[i].devices[seen[i]]
+			names[d.Name] = pcs[i].name + " (" + own.Name + ")"
+			realFree[d.Name] = own.FreeMiB
+			if own.IsCPU() {
+				realFree[d.Name] = pcs[i].freeRAM
+			}
+		}
+		owner[d.Name] = i
+		devs = append(devs, d)
+		seen[i]++
+	}
+	// llama-server would silently continue without a missing worker.
+	for i, p := range pcs {
+		if seen[i] != len(p.devices) {
+			return fail(fmt.Errorf("llama.cpp erreicht %s nicht über den Tunnel (%d von %d Geräten sichtbar)", p.name, seen[i], len(p.devices)))
+		}
+	}
+	if len(pcs) > 1 {
+		for _, d := range devs {
+			opts.Only = append(opts.Only, d.Name)
+		}
+	}
+
 	plan, err := h.Install.Fit(ctx, llama.FitRequest{
-		RPCAddr: rpcAddr, Model: h.Model, Ctx: h.Ctx, Parallel: h.Parallel,
-		Devices: devs, RealFreeMiB: realFree, HostFreeMiB: hostFree,
+		RPC: opts.RPC, Only: opts.Only, Model: h.Model, Ctx: h.Ctx, Parallel: h.Parallel,
+		Devices: devs, RealFreeMiB: realFree, HostFreeMiB: hostFree - draftHost,
 	})
 	rename := func(shares []llama.Share) {
 		for i, s := range shares {
@@ -291,24 +417,50 @@ func (h *Host) plan(ctx context.Context, rpcAddr string, st ctl.Status) (llama.P
 		rename(notFit.Short)
 	}
 	if err != nil {
-		return plan, setupError{err}
+		return fail(setupError{err})
 	}
-	planned, used := 0, false
+	planned, used := make([]int, len(pcs)), false
+	ownRAM := draftHost // everything that shares the RAM of this PC
 	for _, s := range plan.Shares {
-		if s.RPC {
-			planned++
-			used = used || s.ModelMiB > 0
+		if s.Host {
+			ownRAM += s.NeedMiB
+		}
+		if i, ok := owner[s.Name]; ok {
+			planned[i]++
+			used = used || i == 0 && s.ModelMiB > 0
+			if i > 0 && pcs[i].devices[planned[i]-1].IsCPU() {
+				ownRAM += s.NeedMiB
+			}
 		}
 	}
 	// llama-fit-params also reports success if the worker dropped out meanwhile.
-	if planned != n {
-		return plan, fmt.Errorf("Worker %s ist während der Prüfung ausgefallen", st.Hostname)
+	for i, p := range pcs {
+		if planned[i] != seen[i] {
+			return fail(fmt.Errorf("%s ist während der Prüfung ausgefallen", p.name))
+		}
+	}
+	if ownRAM > hostFree {
+		return fail(setupError{&llama.NotFitError{Short: []llama.Share{{Name: "dieser PC (RAM)", NeedMiB: ownRAM, FreeMiB: hostFree}}}})
 	}
 	if !used {
-		slog.Warn("Der Worker hat zu wenig freien Speicher und bekommt keinen Teil des Modells", "worker", st.Hostname)
+		slog.Warn("Der Worker hat zu wenig freien Speicher und bekommt keinen Teil des Modells", "worker", pcs[0].name)
 	}
 	rename(plan.Shares)
-	return plan, nil
+	if draft != nil {
+		plan.Shares = append(plan.Shares, *draft)
+	}
+	opts.Plan = plan.Args
+	return plan, opts, nil
+}
+
+// shareThreads divides the processor between this PC's part of the model and
+// the draft model, because both compute at the same time. llama.cpp's threads
+// wait for each other in busy loops, so more threads than cores make it many
+// times slower. Like llama.cpp, count two logical processors as one core.
+func shareThreads(processors int) (stage, draft int) {
+	cores := max(2, processors/2)
+	draft = max(1, cores/4)
+	return cores - draft, draft
 }
 
 // heartbeat watches the worker through the control channel. llama-server

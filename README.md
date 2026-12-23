@@ -1,12 +1,13 @@
 # RigPool
 
 RigPool verbindet normale PCs im selben LAN, damit ein großes Sprachmodell
-läuft, das auf keinen der PCs allein passt. Gerechnet wird mit unverändertem
-[llama.cpp](https://github.com/ggml-org/llama.cpp). RigPool kümmert sich um die
-sichere Verbindung, die Speicherprüfung und um Ausfälle.
+läuft, das auf keinen der PCs allein passt. Gerechnet wird mit
+[llama.cpp](https://github.com/ggml-org/llama.cpp), unverändert bis auf ein
+Zusatzpaket, das nur für das [Vorausraten](#vorausraten) nötig ist. RigPool
+kümmert sich um die sichere Verbindung, die Speicherprüfung und um Ausfälle.
 
 **Mehr Speicher, nicht mehr Tempo.** Die PCs rechnen bei jedem Token
-nacheinander. Passt ein Modell schon auf einen PC, ist es dort allein fast
+nacheinander. Vorausraten kann diesen Verlust verkleinern. Passt ein Modell schon auf einen PC, ist es dort allein fast
 immer schneller.
 
 ## Stand
@@ -73,6 +74,42 @@ Jedes Programm mit OpenAI-kompatibler API funktioniert, Basis-URL
 `http://127.0.0.1:8080/v1`. Für Zugriff von anderen Geräten:
 `--api 0.0.0.0:8080 --api-key EIN-LANGER-SCHLÜSSEL`. Diese Verbindung ist nicht verschlüsselt.
 
+## Vorausraten
+
+Ohne Vorausraten rechnet immer nur ein PC, der andere wartet. Mit einem kleinen
+**Draft-Modell** rät RigPool die nächsten Token und schickt sie sofort los.
+Beide PCs rechnen dann gleichzeitig. Jedes Token entscheidet das große Modell.
+Falsch geratene werden verworfen und auf allen PCs zurückgerollt.
+
+1. Zusatzpaket `rigpool-llama-b13368` für Windows oder Linux laden: unter
+   [Actions](https://github.com/GotUrBack-Public/RigPool/actions/workflows/ci.yml)
+   den neuesten grünen Lauf auf `main` öffnen, unten bei „Artifacts“ (dafür muss
+   man bei GitHub angemeldet sein). Oder [selbst bauen](llama.cpp/README.md).
+2. Auf dem **Hauptrechner** den llama.cpp-Ordner kopieren und die Dateien aus dem
+   Zusatzpaket in die Kopie legen, vorhandene ersetzen. Unter Linux danach
+   `chmod +x llama-server`. Der Worker bleibt, wie er ist.
+3. Ein kleines Modell **aus derselben Familie** nehmen, zum Beispiel ein 0,5B-
+   zu einem 32B-Modell. RigPool prüft vor dem Start, ob der Tokenizer passt.
+
+```bash
+rigpool start --llama-dir KOPIERTER-ORDNER --draft kleines-modell.gguf --save
+```
+
+Abschalten mit `--speculate=false`. Gut zu wissen:
+
+- Es beginnt mit 4 geratenen Token. Bei vielen Treffern werden es mehr, bei
+  wenigen weniger, zuletzt macht es eine Pause.
+- Das große Modell muss ganz auf die Geräte des Pools passen, auch der
+  Hauptrechner rechnet mit. Geht es nicht, nennt RigPool den Grund und läuft
+  ohne Vorausraten.
+- Es wirkt nur, solange eine einzige Anfrage läuft.
+- Die Antworten kommen immer vom großen Modell. Bei Token, die fast gleich
+  wahrscheinlich sind, kann der Text trotzdem anders ausfallen, weil llama.cpp
+  mehrere Token auf einmal anders rundet als einzeln.
+- Ob es schneller wird, hängt von Modell, Text und PCs ab. Gemessen ist das auf
+  echten PCs noch nicht. Raten, Hauptrechner und Worker brauchen eigene
+  Rechenleistung: Teilen sie sich einen Prozessor, wird es langsamer.
+
 ## Wenn etwas ausfällt
 
 - `http://127.0.0.1:8080/health` und `/rigpool/status` zeigen, was los ist.
@@ -115,6 +152,12 @@ Mit echtem llama.cpp:
 
 ```bash
 RIGPOOL_E2E_LLAMA_DIR=/pfad/zu/llama.cpp RIGPOOL_E2E_MODEL=/pfad/zu/modell.gguf go test -v -run RealLlama ./internal/host
+```
+
+Vorausraten, mit dem Zusatzpaket:
+
+```bash
+RIGPOOL_E2E_PATCHED_DIR=/pfad/zu/llama.cpp RIGPOOL_E2E_TARGET=/pfad/zu/gross.gguf RIGPOOL_E2E_DRAFT=/pfad/zu/klein.gguf go test -v -run RealSpeculation ./internal/host
 ```
 
 ## Lizenz

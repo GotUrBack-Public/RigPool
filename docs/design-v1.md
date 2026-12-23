@@ -1,6 +1,7 @@
 # RigPool Version 1: Design
 
-Stand: 2026-12-23. Gilt für llama.cpp v1.2.0 (Build b13368).
+Stand: 2026-12-23. Gilt für llama.cpp v1.2.0 (Build b13368). Vorausraten kam
+später dazu und hat ein [eigenes Dokument](design-speculation.md).
 
 ## Ziel
 

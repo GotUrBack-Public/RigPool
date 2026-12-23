@@ -21,7 +21,8 @@ const (
 
 // FitRequest describes the model and the memory that is really free.
 type FitRequest struct {
-	RPCAddr  string
+	RPC      []string
+	Only     []string // names of the devices to use, empty for llama.cpp's choice
 	Model    string
 	Ctx      int
 	Parallel int
@@ -51,11 +52,16 @@ type Plan struct {
 type NotFitError struct{ Short []Share }
 
 func (e *NotFitError) Error() string {
+	return "das Modell passt nicht in den gemeinsamen Speicher: " + e.Numbers()
+}
+
+// Numbers says for each device what is needed and what is free.
+func (e *NotFitError) Numbers() string {
 	parts := make([]string, len(e.Short))
 	for i, s := range e.Short {
 		parts[i] = fmt.Sprintf("%s braucht %s, frei sind %s", s.Name, GiB(s.NeedMiB), GiB(s.FreeMiB))
 	}
-	return "das Modell passt nicht in den gemeinsamen Speicher: " + strings.Join(parts, "; ")
+	return strings.Join(parts, "; ")
 }
 
 // GiB formats a MiB amount for people.
@@ -69,7 +75,7 @@ func GiB(mib uint64) string {
 func (in Install) Fit(ctx context.Context, r FitRequest) (Plan, error) {
 	ctx, cancel := context.WithTimeout(ctx, fitTimeout)
 	defer cancel()
-	base := []string{"--rpc", r.RPCAddr, "-m", r.Model, "-np", strconv.Itoa(r.Parallel), "--split-mode", "layer"}
+	base := append(deviceArgs(r.RPC, r.Only), "-m", r.Model, "-np", strconv.Itoa(r.Parallel), "--split-mode", "layer")
 
 	args := append(append([]string{}, base...), "-c", strconv.Itoa(r.Ctx))
 	if m := margins(r.Devices, r.RealFreeMiB); m != "" {
@@ -84,12 +90,7 @@ func (in Install) Fit(ctx context.Context, r FitRequest) (Plan, error) {
 		return Plan{}, err
 	}
 
-	args = append(append([]string{}, base...), planArgs...)
-	out, errOut, err = proc.Run(ctx, in.FitPath, append(args, "-fitp", "on", "--log-jsonl"), Env())
-	if err != nil {
-		return Plan{}, fmt.Errorf("llama.cpp kann den Speicherbedarf nicht berechnen: %s", reason(err, errOut))
-	}
-	shares, err := parseBreakdown(out)
+	shares, err := in.breakdown(ctx, append(append([]string{}, base...), planArgs...))
 	if err != nil {
 		return Plan{}, err
 	}
@@ -109,6 +110,31 @@ func (in Install) Fit(ctx context.Context, r FitRequest) (Plan, error) {
 		return Plan{}, &NotFitError{Short: short}
 	}
 	return Plan{Args: planArgs, Shares: shares}, nil
+}
+
+func (in Install) breakdown(ctx context.Context, args []string) ([]Share, error) {
+	out, errOut, err := proc.Run(ctx, in.FitPath, append(args, "-fitp", "on", "--log-jsonl"), Env())
+	if err != nil {
+		return nil, fmt.Errorf("llama.cpp kann den Speicherbedarf nicht berechnen: %s", reason(err, errOut))
+	}
+	return parseBreakdown(out)
+}
+
+// Need calculates the memory of a model that runs only on this PC, on one
+// device or on the CPU if device is empty.
+func (in Install) Need(ctx context.Context, model, device string, ctxSize, parallel int) (deviceMiB, hostMiB uint64, err error) {
+	ctx, cancel := context.WithTimeout(ctx, fitTimeout)
+	defer cancel()
+	shares, err := in.breakdown(ctx, []string{"--device", deviceOrNone(device), "-ngl", "all", "-m", model,
+		"-c", strconv.Itoa(ctxSize), "-np", strconv.Itoa(parallel)})
+	for _, s := range shares {
+		if s.Host {
+			hostMiB += s.NeedMiB
+		} else {
+			deviceMiB += s.NeedMiB
+		}
+	}
+	return deviceMiB, hostMiB, err
 }
 
 // margins raises the safety margin of devices whose free memory llama.cpp

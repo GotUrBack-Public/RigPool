@@ -1,12 +1,21 @@
 package main
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/GotUrBack-Public/RigPool/internal/fakellama"
+	"github.com/GotUrBack-Public/RigPool/internal/llama"
 )
+
+func TestMain(m *testing.M) {
+	fakellama.Main()
+	os.Exit(m.Run())
+}
 
 func TestSavedSettingsAndFlags(t *testing.T) {
 	dir := t.TempDir()
@@ -63,5 +72,66 @@ func TestMistakesAreExplained(t *testing.T) {
 		if err := run(t.Context(), args); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: want %q, got %v", args, want, err)
 		}
+	}
+}
+
+// vocabFile is a GGUF file that holds nothing but a tokenizer.
+func vocabFile(t *testing.T, name string, tokens ...string) string {
+	t.Helper()
+	text := func(s string) []byte {
+		return append(binary.LittleEndian.AppendUint64(nil, uint64(len(s))), s...)
+	}
+	b := []byte("GGUF\x03\x00\x00\x00")
+	b = binary.LittleEndian.AppendUint64(b, 0)
+	b = binary.LittleEndian.AppendUint64(b, 2)
+	b = append(b, text("tokenizer.ggml.model")...)
+	b = binary.LittleEndian.AppendUint32(b, 8)
+	b = append(b, text("gpt2")...)
+	b = append(b, text("tokenizer.ggml.tokens")...)
+	b = binary.LittleEndian.AppendUint32(b, 9)
+	b = binary.LittleEndian.AppendUint32(b, 8)
+	b = binary.LittleEndian.AppendUint64(b, uint64(len(tokens)))
+	for _, s := range tokens {
+		b = append(b, text(s)...)
+	}
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDraftIsCheckedBeforeLoading(t *testing.T) {
+	big := vocabFile(t, "gross.gguf", "0", "1", "2", "3", "4", "a", "b")
+	same := vocabFile(t, "klein.gguf", "0", "1", "2", "3", "4", "a", "b")
+	other := vocabFile(t, "fremd.gguf", "0", "1", "2", "3", "4", "a", "x")
+	patched := fakellama.Install(t, fakellama.Behaviour{})
+	stock := fakellama.Install(t, fakellama.Behaviour{Unpatched: true})
+	for name, c := range map[string]struct {
+		inst  llama.Install
+		draft string
+		want  string
+	}{
+		"fits":              {patched, same, ""},
+		"not a model":       {patched, os.Args[0], "--draft: "},
+		"other tokenizer":   {patched, other, "fremd.gguf hat einen anderen Tokenizer"},
+		"unpatched program": {stock, same, "Zusatzpaket von RigPool"},
+	} {
+		err := checkDraft(t.Context(), c.inst, big, c.draft)
+		if (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: want %q, got %v", name, c.want, err)
+		}
+	}
+}
+
+// Settings saved by version 1 do not mention speculation.
+func TestOldSettingsKeepSpeculationOn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, settingsFile), []byte(`{"start":{"ctx":4096}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := startSettings{Guess: true}
+	if err := loadSettings(dir, "start", &s); err != nil || !s.Guess || s.Ctx != 4096 {
+		t.Fatalf("%+v %v", s, err)
 	}
 }
